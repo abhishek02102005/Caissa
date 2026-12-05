@@ -54,3 +54,36 @@ tasks.register('perftSuite', Test) {
 tasks.named('run') {
     standardInput = System.in
 }
+
+// --- caissaJarConfigured: runnable engine JAR ---
+jar {
+    archiveBaseName = 'caissa-engine'
+    archiveVersion = '0.3.0'
+    duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+
+    manifest {
+        attributes(
+            'Main-Class': 'com.caissa.engine.Main',
+            'Implementation-Title': 'Caissa Engine',
+            'Implementation-Version': '0.3.0',
+            'Implementation-Vendor': 'Abhishek'
+        )
+    }
+
+    from {
+        configurations.runtimeClasspath.collect {
+            it.isDirectory() ? it : zipTree(it)
+        }
+    }
+}
+
+tasks.register('fatJar') {
+    group = 'distribution'
+    description = 'Builds the runnable Caissa engine JAR.'
+    dependsOn tasks.named('jar')
+
+    doLast {
+        println "Engine JAR: " + tasks.named('jar').get()
+                .archiveFile.get().asFile.absolutePath
+    }
+}
