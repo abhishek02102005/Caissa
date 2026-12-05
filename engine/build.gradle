@@ -24,8 +24,29 @@ dependencies {
 
 application {
     mainClass = 'com.caissa.engine.Main'
+    applicationDefaultJvmArgs = ['-Xss16m']
 }
 
 test {
-    useJUnitPlatform()
+    useJUnitPlatform {
+        excludeTags 'slow'
+    }
+}
+
+tasks.register('perftSuite', Test) {
+    description = 'Runs the deep perft verification suite.'
+    group = 'verification'
+
+    testClassesDirs = sourceSets.test.output.classesDirs
+    classpath = sourceSets.test.runtimeClasspath
+    maxHeapSize = '2g'
+
+    useJUnitPlatform {
+        includeTags 'slow'
+    }
+
+    testLogging {
+        events 'passed', 'failed'
+        showStandardStreams = true
+    }
 }
