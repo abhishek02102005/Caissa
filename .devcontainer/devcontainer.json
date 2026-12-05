@@ -1,0 +1,8 @@
+{
+  "name": "caissa",
+  "image": "mcr.microsoft.com/devcontainers/base:ubuntu",
+  "features": {
+    "ghcr.io/devcontainers/features/java:1": { "version": "21", "installGradle": true },
+    "ghcr.io/devcontainers/features/python:1": { "version": "3.12" }
+  }
+}

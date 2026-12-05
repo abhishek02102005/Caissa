@@ -1,0 +1,15 @@
+.gradle/
+build/
+*.class
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+dist/
+.idea/
+.vscode/
+.DS_Store
+*.sqlite
+*.db
+training/data/
+training/checkpoints/
