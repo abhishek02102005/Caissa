@@ -29,6 +29,11 @@ public final class Board {
     private int enPassantSquare;
     private int halfmoveClock;
     private int fullmoveNumber;
+    private final long[] repetitionKeys =
+            new long[MAX_UNDO + 1];
+
+    private int repetitionPly;
+
     private int undoPly;
     private long zobristKey;
 
@@ -59,6 +64,8 @@ public final class Board {
         board.fullmoveNumber = parseFullmove(fields[5]);
         board.validate();
         board.zobristKey = Zobrist.compute(board);
+        board.repetitionKeys[0] = board.zobristKey;
+        board.repetitionPly = 0;
         return board;
     }
 
@@ -229,6 +236,27 @@ public final class Board {
         }
     }
 
+    public int repetitionCount() {
+        int count = 0;
+        long key = zobristKey;
+
+        for (int index = repetitionPly; index >= 0; index -= 2) {
+            if (repetitionKeys[index] == key) {
+                count++;
+            }
+        }
+
+        return count;
+    }
+
+    public boolean isThreefoldRepetition() {
+        return repetitionCount() >= 3;
+    }
+
+    public boolean isDrawByFiftyMoveRule() {
+        return halfmoveClock >= 100;
+    }
+
     public void makeMove(int move) {
         if (move == Move.NONE) {
             throw new IllegalArgumentException("Cannot make a null move");
@@ -332,6 +360,9 @@ public final class Board {
 
         sideToMove = Colour.opposite(sideToMove);
         zobristKey ^= Zobrist.sideToMove();
+
+        repetitionPly++;
+        repetitionKeys[repetitionPly] = zobristKey;
     }
 
     public void unmakeMove() {
@@ -394,6 +425,7 @@ public final class Board {
 
         // Restore this last because piece operations above alter the key.
         zobristKey = undoKeys[index];
+        repetitionPly--;
     }
 
     /**
@@ -421,6 +453,9 @@ public final class Board {
 
         sideToMove = Colour.opposite(sideToMove);
         zobristKey ^= Zobrist.sideToMove();
+
+        repetitionPly++;
+        repetitionKeys[repetitionPly] = zobristKey;
     }
 
     public void unmakeNullMove() {
@@ -437,6 +472,7 @@ public final class Board {
         halfmoveClock = undoHalfmove[index];
         fullmoveNumber = undoFullmove[index];
         zobristKey = undoKeys[index];
+        repetitionPly--;
     }
 
     private void saveUndo(int move, int capturedPiece) {

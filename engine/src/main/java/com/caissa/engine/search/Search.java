@@ -225,7 +225,9 @@ public final class Search {
         boolean isRoot = ply == 0;
         boolean isPvNode = beta - alpha > 1;
 
-        if (!isRoot && board.halfmoveClock() >= 100) {
+        if (!isRoot
+                && (board.isDrawByFiftyMoveRule()
+                || board.isThreefoldRepetition())) {
             return 0;
         }
 
