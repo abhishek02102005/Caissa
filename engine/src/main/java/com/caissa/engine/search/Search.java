@@ -11,10 +11,10 @@ import com.caissa.engine.eval.Evaluator;
 import java.util.Arrays;
 
 /**
- * Iterative-deepening negamax search with principal variation search,
- * aspiration windows, null-move pruning, late move reductions, check
- * extensions, killer and history ordering, quiescence and a transposition
- * table.
+ * Iterative-deepening PVS with aspiration windows, null-move pruning, LMR,
+ * futility pruning, late-move pruning, SEE capture ordering and quiescence
+ * pruning, killer moves, history heuristic, counter-move heuristic and check
+ * extensions.
  */
 public final class Search {
     private static final int MAX_PLY = 128;
@@ -24,6 +24,9 @@ public final class Search {
 
     private static final int NULL_MOVE_REDUCTION = 3;
     private static final int ASPIRATION_WINDOW = 25;
+    private static final int FUTILITY_MARGIN_PER_DEPTH = 120;
+    private static final int DELTA_MARGIN = 200;
+    private static final int LMP_BASE = 3;
 
     private static final int[] PIECE_VALUE = {
             0, 100, 325, 335, 500, 975, 20_000
@@ -31,6 +34,8 @@ public final class Search {
 
     private final Evaluator evaluator = new Evaluator();
     private final MoveGenerator generator = new MoveGenerator();
+    private final StaticExchangeEvaluator see =
+            new StaticExchangeEvaluator();
     private final TranspositionTable table;
     private final SearchHeuristics heuristics = new SearchHeuristics();
 
@@ -45,6 +50,9 @@ public final class Search {
             new int[MAX_PLY];
 
     private final int[] staticEval = new int[MAX_PLY];
+
+    // Counter-move table: [colour][from][to]
+    private final int[][][] counterMove = new int[2][64][64];
 
     private volatile boolean stopRequested;
 
@@ -69,6 +77,12 @@ public final class Search {
     public void clear() {
         table.clear();
         heuristics.clear();
+
+        for (int c = 0; c < 2; c++) {
+            for (int f = 0; f < 64; f++) {
+                Arrays.fill(counterMove[c][f], Move.NONE);
+            }
+        }
     }
 
     public void stop() {
@@ -132,11 +146,7 @@ public final class Search {
                     table.hashFull(),
                     bestLine.clone()));
 
-            if (isMateScore(score)) {
-                break;
-            }
-
-            if (stopRequested) {
+            if (isMateScore(score) || stopRequested) {
                 break;
             }
         }
@@ -162,6 +172,10 @@ public final class Search {
                 stopRequested);
     }
 
+    // -----------------------------------------------------------------------
+    // Root search with aspiration windows
+    // -----------------------------------------------------------------------
+
     private int searchRoot(
             Board board,
             int depth,
@@ -169,12 +183,9 @@ public final class Search {
 
         if (depth <= 2 || isMateScore(previousScore)) {
             return negamax(
-                    board,
-                    depth,
-                    0,
-                    -Evaluator.INFINITY,
-                    Evaluator.INFINITY,
-                    true);
+                    board, depth, 0,
+                    -Evaluator.INFINITY, Evaluator.INFINITY,
+                    true, Move.NONE);
         }
 
         int alpha = previousScore - ASPIRATION_WINDOW;
@@ -182,21 +193,19 @@ public final class Search {
         int window = ASPIRATION_WINDOW;
 
         while (true) {
-            int score = negamax(board, depth, 0, alpha, beta, true);
+            int score = negamax(
+                    board, depth, 0, alpha, beta,
+                    true, Move.NONE);
 
             if (stopRequested) {
                 return score;
             }
 
             if (score <= alpha) {
-                alpha = Math.max(
-                        -Evaluator.INFINITY,
-                        alpha - window);
+                alpha = Math.max(-Evaluator.INFINITY, alpha - window);
                 window *= 2;
             } else if (score >= beta) {
-                beta = Math.min(
-                        Evaluator.INFINITY,
-                        beta + window);
+                beta = Math.min(Evaluator.INFINITY, beta + window);
                 window *= 2;
             } else {
                 return score;
@@ -204,13 +213,18 @@ public final class Search {
         }
     }
 
+    // -----------------------------------------------------------------------
+    // Main negamax PVS
+    // -----------------------------------------------------------------------
+
     private int negamax(
             Board board,
             int depth,
             int ply,
             int alpha,
             int beta,
-            boolean canNull) {
+            boolean canNull,
+            int previousMove) {
 
         if (ply >= MAX_PLY - 1) {
             return evaluator.evaluate(board);
@@ -238,6 +252,7 @@ public final class Search {
         nodes++;
         selectiveDepth = Math.max(selectiveDepth, ply);
 
+        // Transposition table lookup
         long key = board.zobristKey();
         int tableIndex = table.find(key);
         int tableMove = Move.NONE;
@@ -247,20 +262,16 @@ public final class Search {
 
             if (!isPvNode && table.depth(tableIndex) >= depth) {
                 int tableScore = scoreFromTable(
-                        table.score(tableIndex),
-                        ply);
-
+                        table.score(tableIndex), ply);
                 int flag = table.flag(tableIndex);
 
                 if (flag == TranspositionTable.EXACT) {
                     return tableScore;
                 }
-
                 if (flag == TranspositionTable.LOWER_BOUND
                         && tableScore >= beta) {
                     return tableScore;
                 }
-
                 if (flag == TranspositionTable.UPPER_BOUND
                         && tableScore <= alpha) {
                     return tableScore;
@@ -269,20 +280,23 @@ public final class Search {
         }
 
         int sideToMove = board.sideToMove();
+        int colourIndex = SearchHeuristics.colourIndex(sideToMove);
         boolean inCheck = board.inCheck(sideToMove);
 
         staticEval[ply] = inCheck
                 ? Evaluator.INFINITY
                 : evaluator.evaluate(board);
 
+        // Reverse futility pruning
         if (!isPvNode
                 && !inCheck
-                && depth <= 3
-                && staticEval[ply] - 120 * depth >= beta
+                && depth <= 7
+                && staticEval[ply] - FUTILITY_MARGIN_PER_DEPTH * depth >= beta
                 && Math.abs(beta) < MATE_THRESHOLD) {
             return staticEval[ply];
         }
 
+        // Null-move pruning
         if (canNull
                 && !isPvNode
                 && !inCheck
@@ -294,47 +308,70 @@ public final class Search {
                     + (depth >= 6 ? 1 : 0);
 
             board.makeNullMove();
-
             int nullScore = -negamax(
-                    board,
-                    depth - 1 - reduction,
-                    ply + 1,
-                    -beta,
-                    -beta + 1,
-                    false);
-
+                    board, depth - 1 - reduction, ply + 1,
+                    -beta, -beta + 1, false, Move.NONE);
             board.unmakeNullMove();
 
-            if (stopRequested) {
-                return 0;
-            }
+            if (stopRequested) return 0;
 
             if (nullScore >= beta) {
                 return nullScore >= MATE_THRESHOLD ? beta : nullScore;
             }
         }
 
+        // Move generation and ordering
         MoveList moves = moveLists[ply];
         generator.generateLegal(board, moves);
 
         if (moves.size() == 0) {
-            return inCheck
-                    ? -Evaluator.MATE_SCORE + ply
-                    : 0;
+            return inCheck ? -Evaluator.MATE_SCORE + ply : 0;
         }
 
-        scoreMoves(board, moves, ply, tableMove, sideToMove);
+        int counterMoveHint = previousMove != Move.NONE
+                ? counterMove[colourIndex]
+                        [Move.from(previousMove)]
+                        [Move.to(previousMove)]
+                : Move.NONE;
+
+        scoreMoves(board, moves, ply, tableMove,
+                sideToMove, counterMoveHint);
 
         int originalAlpha = alpha;
         int bestMove = Move.NONE;
         int bestScore = -Evaluator.INFINITY;
         int searchedMoves = 0;
+        int quietSearched = 0;
 
         for (int index = 0; index < moves.size(); index++) {
             selectBestMove(moves, ply, index);
 
             int move = moves.get(index);
             boolean quiet = isQuiet(board, move);
+
+            // Futility pruning (near the leaves, non-PV, not in check)
+            if (!isPvNode
+                    && !inCheck
+                    && depth <= 6
+                    && searchedMoves > 0
+                    && quiet
+                    && Math.abs(alpha) < MATE_THRESHOLD) {
+
+                int futilityMargin = FUTILITY_MARGIN_PER_DEPTH * depth;
+
+                if (staticEval[ply] + futilityMargin <= alpha) {
+                    continue;
+                }
+            }
+
+            // Late-move pruning
+            if (!isPvNode
+                    && !inCheck
+                    && depth <= 4
+                    && quiet
+                    && quietSearched >= LMP_BASE + depth * depth) {
+                continue;
+            }
 
             board.makeMove(move);
 
@@ -346,12 +383,8 @@ public final class Search {
 
             if (searchedMoves == 0) {
                 score = -negamax(
-                        board,
-                        newDepth,
-                        ply + 1,
-                        -beta,
-                        -alpha,
-                        true);
+                        board, newDepth, ply + 1,
+                        -beta, -alpha, true, move);
             } else {
                 int reduction = 0;
 
@@ -361,7 +394,9 @@ public final class Search {
                         && !givesCheck
                         && searchedMoves >= 3) {
 
-                    reduction = 1 + (searchedMoves >= 6 ? 1 : 0);
+                    reduction = 1
+                            + (searchedMoves >= 6 ? 1 : 0)
+                            + (searchedMoves >= 12 ? 1 : 0);
 
                     if (isPvNode && reduction > 0) {
                         reduction--;
@@ -369,45 +404,28 @@ public final class Search {
                 }
 
                 score = -negamax(
-                        board,
-                        newDepth - reduction,
-                        ply + 1,
-                        -alpha - 1,
-                        -alpha,
-                        true);
+                        board, newDepth - reduction, ply + 1,
+                        -alpha - 1, -alpha, true, move);
 
-                if (!stopRequested
-                        && reduction > 0
-                        && score > alpha) {
+                if (!stopRequested && reduction > 0 && score > alpha) {
                     score = -negamax(
-                            board,
-                            newDepth,
-                            ply + 1,
-                            -alpha - 1,
-                            -alpha,
-                            true);
+                            board, newDepth, ply + 1,
+                            -alpha - 1, -alpha, true, move);
                 }
 
-                if (!stopRequested
-                        && score > alpha
-                        && score < beta) {
+                if (!stopRequested && score > alpha && score < beta) {
                     score = -negamax(
-                            board,
-                            newDepth,
-                            ply + 1,
-                            -beta,
-                            -alpha,
-                            true);
+                            board, newDepth, ply + 1,
+                            -beta, -alpha, true, move);
                 }
             }
 
             board.unmakeMove();
 
-            if (stopRequested) {
-                return 0;
-            }
+            if (stopRequested) return 0;
 
             searchedMoves++;
+            if (quiet) quietSearched++;
 
             if (score > bestScore) {
                 bestScore = score;
@@ -422,17 +440,19 @@ public final class Search {
             if (alpha >= beta) {
                 if (quiet) {
                     heuristics.addKiller(ply, move);
-                    heuristics.addHistory(
-                            SearchHeuristics.colourIndex(sideToMove),
-                            move,
-                            depth);
+                    heuristics.addHistory(colourIndex, move, depth);
+
+                    if (previousMove != Move.NONE) {
+                        counterMove[colourIndex]
+                                [Move.from(previousMove)]
+                                [Move.to(previousMove)] = move;
+                    }
                 }
                 break;
             }
         }
 
         int flag;
-
         if (bestScore <= originalAlpha) {
             flag = TranspositionTable.UPPER_BOUND;
         } else if (bestScore >= beta) {
@@ -441,15 +461,15 @@ public final class Search {
             flag = TranspositionTable.EXACT;
         }
 
-        table.store(
-                key,
-                depth,
-                scoreToTable(bestScore, ply),
-                flag,
-                bestMove);
+        table.store(key, depth,
+                scoreToTable(bestScore, ply), flag, bestMove);
 
         return bestScore;
     }
+
+    // -----------------------------------------------------------------------
+    // Quiescence search with SEE pruning
+    // -----------------------------------------------------------------------
 
     private int quiescence(
             Board board,
@@ -466,29 +486,24 @@ public final class Search {
         principalVariationLength[ply] = 0;
 
         boolean inCheck = board.inCheck(board.sideToMove());
+        int standPat = 0;
 
         if (!inCheck) {
-            int standPat = evaluator.evaluate(board);
+            standPat = evaluator.evaluate(board);
 
-            if (standPat >= beta) {
-                return standPat;
-            }
-
-            if (standPat > alpha) {
-                alpha = standPat;
-            }
+            if (standPat >= beta) return standPat;
+            if (standPat > alpha) alpha = standPat;
         }
 
         MoveList moves = moveLists[ply];
         generator.generateLegal(board, moves);
 
         if (moves.size() == 0) {
-            return inCheck
-                    ? -Evaluator.MATE_SCORE + ply
-                    : 0;
+            return inCheck ? -Evaluator.MATE_SCORE + ply : standPat;
         }
 
-        scoreMoves(board, moves, ply, Move.NONE, board.sideToMove());
+        scoreMoves(board, moves, ply, Move.NONE,
+                board.sideToMove(), Move.NONE);
 
         for (int index = 0; index < moves.size(); index++) {
             selectBestMove(moves, ply, index);
@@ -501,23 +516,36 @@ public final class Search {
                 continue;
             }
 
+            // Delta pruning
+            if (!inCheck
+                    && Move.isCapture(move)
+                    && !Move.isPromotion(move)) {
+
+                int capturedType = Piece.typeOf(
+                        board.pieceAt(Move.to(move)));
+                int capturedValue = capturedType >= Piece.PAWN
+                        ? PIECE_VALUE[capturedType]
+                        : 0;
+
+                if (standPat + capturedValue + DELTA_MARGIN <= alpha) {
+                    continue;
+                }
+            }
+
+            // SEE pruning: skip losing captures
+            if (!inCheck
+                    && Move.isCapture(move)
+                    && see.evaluate(board, move) < 0) {
+                continue;
+            }
+
             board.makeMove(move);
-
-            int score = -quiescence(
-                    board,
-                    ply + 1,
-                    -beta,
-                    -alpha);
-
+            int score = -quiescence(board, ply + 1, -beta, -alpha);
             board.unmakeMove();
 
-            if (stopRequested) {
-                return 0;
-            }
+            if (stopRequested) return 0;
 
-            if (score >= beta) {
-                return score;
-            }
+            if (score >= beta) return score;
 
             if (score > alpha) {
                 alpha = score;
@@ -528,47 +556,42 @@ public final class Search {
         return alpha;
     }
 
+    // -----------------------------------------------------------------------
+    // Move ordering
+    // -----------------------------------------------------------------------
+
     private void scoreMoves(
             Board board,
             MoveList moves,
             int ply,
             int tableMove,
-            int sideToMove) {
+            int sideToMove,
+            int counterMoveHint) {
 
         int[] scores = moveScores[ply];
         int colourIndex = SearchHeuristics.colourIndex(sideToMove);
 
         for (int index = 0; index < moves.size(); index++) {
             int move = moves.get(index);
-            int score = 0;
+            int score;
 
             if (move == tableMove) {
                 score = 3_000_000;
             } else if (Move.isCapture(move)) {
-                int victim;
+                int seeScore = see.evaluate(board, move);
 
-                if (Move.flag(move) == Move.EN_PASSANT) {
-                    victim = Piece.PAWN;
-                } else {
-                    int targetPiece = board.pieceAt(Move.to(move));
-                    victim = targetPiece == Piece.EMPTY
-                            ? Piece.PAWN
-                            : Piece.typeOf(targetPiece);
-                }
-
-                int attacker = Piece.typeOf(
-                        board.pieceAt(Move.from(move)));
-
-                score = 2_000_000
-                        + PIECE_VALUE[victim] * 16
-                        - PIECE_VALUE[attacker];
+                score = seeScore >= 0
+                        ? 2_000_000 + seeScore
+                        : 1_000_000 + seeScore;
             } else if (Move.isPromotion(move)) {
-                score = 1_800_000
+                score = 1_900_000
                         + PIECE_VALUE[Move.promotionType(move)];
             } else if (heuristics.isKiller(ply, move)) {
                 score = heuristics.killer(ply, 0) == move
                         ? 1_200_000
                         : 1_100_000;
+            } else if (move == counterMoveHint) {
+                score = 1_050_000;
             } else {
                 score = heuristics.historyScore(colourIndex, move);
             }
@@ -585,23 +608,23 @@ public final class Search {
         int[] scores = moveScores[ply];
         int bestIndex = startIndex;
 
-        for (int index = startIndex + 1;
-             index < moves.size();
-             index++) {
-
-            if (scores[index] > scores[bestIndex]) {
-                bestIndex = index;
+        for (int i = startIndex + 1; i < moves.size(); i++) {
+            if (scores[i] > scores[bestIndex]) {
+                bestIndex = i;
             }
         }
 
         if (bestIndex != startIndex) {
             moves.swap(startIndex, bestIndex);
-
-            int temporary = scores[startIndex];
+            int tmp = scores[startIndex];
             scores[startIndex] = scores[bestIndex];
-            scores[bestIndex] = temporary;
+            scores[bestIndex] = tmp;
         }
     }
+
+    // -----------------------------------------------------------------------
+    // Helpers
+    // -----------------------------------------------------------------------
 
     private boolean isQuiet(Board board, int move) {
         return !Move.isCapture(move) && !Move.isPromotion(move);
@@ -616,15 +639,12 @@ public final class Search {
 
     private void updatePrincipalVariation(int ply, int move) {
         principalVariation[ply][0] = move;
-
         int childLength = principalVariationLength[ply + 1];
 
         if (childLength > 0) {
             System.arraycopy(
-                    principalVariation[ply + 1],
-                    0,
-                    principalVariation[ply],
-                    1,
+                    principalVariation[ply + 1], 0,
+                    principalVariation[ply], 1,
                     childLength);
         }
 
@@ -632,9 +652,7 @@ public final class Search {
     }
 
     private boolean shouldStop() {
-        if (stopRequested) {
-            return true;
-        }
+        if (stopRequested) return true;
 
         if (nodeLimit > 0L && nodes >= nodeLimit) {
             stopRequested = true;
@@ -651,8 +669,7 @@ public final class Search {
     }
 
     private long elapsedMillis() {
-        return Math.max(
-                1L,
+        return Math.max(1L,
                 (System.nanoTime() - startNanos) / 1_000_000L);
     }
 
@@ -661,26 +678,14 @@ public final class Search {
     }
 
     private int scoreToTable(int score, int ply) {
-        if (score >= MATE_THRESHOLD) {
-            return score + ply;
-        }
-
-        if (score <= -MATE_THRESHOLD) {
-            return score - ply;
-        }
-
+        if (score >= MATE_THRESHOLD)  return score + ply;
+        if (score <= -MATE_THRESHOLD) return score - ply;
         return score;
     }
 
     private int scoreFromTable(int score, int ply) {
-        if (score >= MATE_THRESHOLD) {
-            return score - ply;
-        }
-
-        if (score <= -MATE_THRESHOLD) {
-            return score + ply;
-        }
-
+        if (score >= MATE_THRESHOLD)  return score - ply;
+        if (score <= -MATE_THRESHOLD) return score + ply;
         return score;
     }
 }
