@@ -58,7 +58,10 @@ public final class Search {
     private long nodes;
     private long nodeLimit;
     private long startNanos;
-    private long deadlineNanos;
+    private long softDeadlineNanos;
+    private long hardDeadlineNanos;
+    private int previousRootBestMove = Move.NONE;
+    private int stableBestMoveIterations;
     private int selectiveDepth;
     private int evaluationNoiseCp;
 
@@ -104,9 +107,16 @@ public final class Search {
         nodeLimit = limits.nodeLimit();
         startNanos = System.nanoTime();
 
-        deadlineNanos = limits.moveTimeMillis() > 0L
-                ? startNanos + limits.moveTimeMillis() * 1_000_000L
+        softDeadlineNanos = limits.softTimeMillis() > 0L
+                ? startNanos + limits.softTimeMillis() * 1_000_000L
                 : Long.MAX_VALUE;
+
+        hardDeadlineNanos = limits.hardTimeMillis() > 0L
+                ? startNanos + limits.hardTimeMillis() * 1_000_000L
+                : Long.MAX_VALUE;
+
+        previousRootBestMove = Move.NONE;
+        stableBestMoveIterations = 0;
 
         int maximumDepth = limits.depth() > 0
                 ? Math.min(limits.depth(), MAX_PLY - 1)
@@ -148,7 +158,17 @@ public final class Search {
                     table.hashFull(),
                     bestLine.clone()));
 
-            if (isMateScore(score) || stopRequested) {
+            if (bestMove == previousRootBestMove
+                    && bestMove != Move.NONE) {
+                stableBestMoveIterations++;
+            } else {
+                stableBestMoveIterations = 1;
+                previousRootBestMove = bestMove;
+            }
+
+            if (isMateScore(score)
+                    || stopRequested
+                    || shouldStopAfterCompletedIteration(depth)) {
                 break;
             }
         }
@@ -660,6 +680,22 @@ public final class Search {
         principalVariationLength[ply] = childLength + 1;
     }
 
+    private boolean shouldStopAfterCompletedIteration(int depth) {
+        if (softDeadlineNanos == Long.MAX_VALUE) {
+            return false;
+        }
+
+        if (depth < 4) {
+            return false;
+        }
+
+        if (stableBestMoveIterations < 2) {
+            return false;
+        }
+
+        return System.nanoTime() >= softDeadlineNanos;
+    }
+
     private boolean shouldStop() {
         if (stopRequested) return true;
 
@@ -669,7 +705,7 @@ public final class Search {
         }
 
         if ((nodes & 2_047L) == 0L
-                && System.nanoTime() >= deadlineNanos) {
+                && System.nanoTime() >= hardDeadlineNanos) {
             stopRequested = true;
             return true;
         }

@@ -72,7 +72,7 @@ class SearchTest {
         Search search = new Search(8);
         SearchResult result = search.search(
                 board,
-                new SearchLimits(20, 0L, 2_000L),
+                new SearchLimits(20, 0L, 0L, 2_000L),
                 SearchListener.NONE);
 
         assertTrue(result.nodes() <= 2_200L);

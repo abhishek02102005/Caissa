@@ -3,18 +3,23 @@ package com.caissa.engine.uci;
 import com.caissa.engine.board.Colour;
 
 /**
- * Converts the remaining clock into a per-move time budget.
+ * Converts the UCI clock into soft and hard per-move budgets.
  *
- * The budget is a fraction of remaining time plus most of the increment, with
- * a safety margin so the engine never oversteps.
+ * The soft limit is the normal target. The hard limit is a safety ceiling
+ * that preserves emergency time and absorbs JVM scheduling delays.
  */
 final class TimeManager {
-    private static final long MOVE_OVERHEAD_MILLIS = 30L;
+    static final long MOVE_OVERHEAD_MILLIS = 30L;
+    static final long EMERGENCY_RESERVE_MILLIS = 120L;
     private static final int DEFAULT_MOVES_TO_GO = 30;
 
-    long computeBudgetMillis(GoParams params, int sideToMove) {
+    TimeBudget computeBudget(GoParams params, int sideToMove) {
         if (params.moveTimeMillis > 0L) {
-            return Math.max(1L, params.moveTimeMillis - MOVE_OVERHEAD_MILLIS);
+            long hard = Math.max(
+                    1L,
+                    params.moveTimeMillis - MOVE_OVERHEAD_MILLIS);
+            long soft = Math.max(1L, hard * 9L / 10L);
+            return new TimeBudget(soft, hard);
         }
 
         long remaining = sideToMove == Colour.WHITE
@@ -26,19 +31,44 @@ final class TimeManager {
                 : params.blackIncrementMillis;
 
         if (remaining <= 0L) {
-            return 0L;
+            return TimeBudget.none();
         }
+
+        long usable = Math.max(
+                1L,
+                remaining
+                        - MOVE_OVERHEAD_MILLIS
+                        - EMERGENCY_RESERVE_MILLIS);
 
         int movesToGo = params.movesToGo > 0
                 ? params.movesToGo
                 : DEFAULT_MOVES_TO_GO;
 
-        long budget = remaining / movesToGo
-                + increment * 3L / 4L;
+        long base = usable / Math.max(1, movesToGo);
+        long incrementUse = increment * 3L / 4L;
 
-        long cap = Math.max(1L, remaining - MOVE_OVERHEAD_MILLIS);
-        budget = Math.min(budget, remaining / 2L);
+        long soft = Math.max(1L, base + incrementUse);
 
-        return Math.max(1L, Math.min(budget, cap));
+        long hard = Math.max(
+                soft,
+                Math.min(
+                        usable,
+                        soft * 3L));
+
+        // Never spend more than half the usable clock on one ordinary move.
+        hard = Math.min(hard, Math.max(1L, usable / 2L));
+
+        if (soft > hard) {
+            soft = hard;
+        }
+
+        return new TimeBudget(soft, hard);
+    }
+
+    /**
+     * Compatibility helper used by older tests.
+     */
+    long computeBudgetMillis(GoParams params, int sideToMove) {
+        return computeBudget(params, sideToMove).hardMillis();
     }
 }

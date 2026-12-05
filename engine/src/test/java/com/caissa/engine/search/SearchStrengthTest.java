@@ -37,6 +37,25 @@ class SearchStrengthTest {
     }
 
     @Test
+    void movetimeUsesHardLimitButStillReturnsMove() {
+        Board board = Board.startingPosition();
+
+        long start = System.nanoTime();
+        SearchResult result = new Search(16).search(
+                board,
+                SearchLimits.moveTime(150),
+                SearchListener.NONE);
+        long millis = Math.max(
+                1L,
+                (System.nanoTime() - start) / 1_000_000L);
+
+        assertTrue(result.bestMove() != Move.NONE);
+        assertTrue(millis < 1_000L,
+                "Search should respect hard movetime limit, took "
+                        + millis + " ms");
+    }
+
+    @Test
     void startposDepthEightStaysWithinNodeBudget() {
         SearchResult result = new Search(16).search(
                 Board.startingPosition(),

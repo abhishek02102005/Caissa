@@ -399,22 +399,28 @@ public final class UciEngine {
         long nodes = strength.applyNodeLimit(params.nodes);
 
         if (params.infinite) {
-            return new SearchLimits(strength.applyDepthLimit(0), 0L, nodes);
+            return new SearchLimits(strength.applyDepthLimit(0), 0L, 0L, nodes);
         }
 
-        long budget = timeManager.computeBudgetMillis(
+        TimeBudget budget = timeManager.computeBudget(
                 params,
                 board.sideToMove());
 
         int depth = params.depth;
 
-        if (depth == 0 && budget == 0L && nodes == 0L) {
+        if (depth == 0
+                && budget.hardMillis() == 0L
+                && nodes == 0L) {
             depth = 6;
         }
 
         depth = strength.applyDepthLimit(depth);
 
-        return new SearchLimits(depth, budget, nodes);
+        return new SearchLimits(
+                depth,
+                budget.softMillis(),
+                budget.hardMillis(),
+                nodes);
     }
 
     private StrengthProfile strengthProfile() {
