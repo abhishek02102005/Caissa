@@ -1,7 +1,6 @@
 package com.caissa.engine.search;
 
 import com.caissa.engine.board.Board;
-import com.caissa.engine.board.Colour;
 import com.caissa.engine.board.Move;
 import com.caissa.engine.board.MoveGenerator;
 import com.caissa.engine.board.MoveList;
@@ -13,8 +12,8 @@ import java.util.Arrays;
 /**
  * Iterative-deepening PVS with aspiration windows, null-move pruning, LMR,
  * futility pruning, late-move pruning, SEE capture ordering and quiescence
- * pruning, killer moves, history heuristic, counter-move heuristic and check
- * extensions.
+ * pruning, killer moves, history heuristic, counter-move heuristic, check
+ * extensions and optional evaluation noise for strength limiting.
  */
 public final class Search {
     private static final int MAX_PLY = 128;
@@ -61,6 +60,7 @@ public final class Search {
     private long startNanos;
     private long deadlineNanos;
     private int selectiveDepth;
+    private int evaluationNoiseCp;
 
     public Search(int hashMegabytes) {
         table = new TranspositionTable(hashMegabytes);
@@ -83,6 +83,10 @@ public final class Search {
                 Arrays.fill(counterMove[c][f], Move.NONE);
             }
         }
+    }
+
+    public void setEvaluationNoiseCp(int centipawns) {
+        evaluationNoiseCp = Math.max(0, centipawns);
     }
 
     public void stop() {
@@ -129,9 +133,7 @@ public final class Search {
             bestScore = score;
 
             int pvLength = principalVariationLength[0];
-            bestLine = Arrays.copyOf(
-                    principalVariation[0],
-                    pvLength);
+            bestLine = Arrays.copyOf(principalVariation[0], pvLength);
 
             if (pvLength > 0) {
                 bestMove = bestLine[0];
@@ -176,11 +178,7 @@ public final class Search {
     // Root search with aspiration windows
     // -----------------------------------------------------------------------
 
-    private int searchRoot(
-            Board board,
-            int depth,
-            int previousScore) {
-
+    private int searchRoot(Board board, int depth, int previousScore) {
         if (depth <= 2 || isMateScore(previousScore)) {
             return negamax(
                     board, depth, 0,
@@ -194,8 +192,7 @@ public final class Search {
 
         while (true) {
             int score = negamax(
-                    board, depth, 0, alpha, beta,
-                    true, Move.NONE);
+                    board, depth, 0, alpha, beta, true, Move.NONE);
 
             if (stopRequested) {
                 return score;
@@ -227,7 +224,7 @@ public final class Search {
             int previousMove) {
 
         if (ply >= MAX_PLY - 1) {
-            return evaluator.evaluate(board);
+            return evaluate(board, ply);
         }
 
         if (shouldStop()) {
@@ -252,7 +249,6 @@ public final class Search {
         nodes++;
         selectiveDepth = Math.max(selectiveDepth, ply);
 
-        // Transposition table lookup
         long key = board.zobristKey();
         int tableIndex = table.find(key);
         int tableMove = Move.NONE;
@@ -285,7 +281,7 @@ public final class Search {
 
         staticEval[ply] = inCheck
                 ? Evaluator.INFINITY
-                : evaluator.evaluate(board);
+                : evaluate(board, ply);
 
         // Reverse futility pruning
         if (!isPvNode
@@ -304,8 +300,7 @@ public final class Search {
                 && staticEval[ply] >= beta
                 && hasNonPawnMaterial(board, sideToMove)) {
 
-            int reduction = NULL_MOVE_REDUCTION
-                    + (depth >= 6 ? 1 : 0);
+            int reduction = NULL_MOVE_REDUCTION + (depth >= 6 ? 1 : 0);
 
             board.makeNullMove();
             int nullScore = -negamax(
@@ -320,7 +315,6 @@ public final class Search {
             }
         }
 
-        // Move generation and ordering
         MoveList moves = moveLists[ply];
         generator.generateLegal(board, moves);
 
@@ -334,8 +328,7 @@ public final class Search {
                         [Move.to(previousMove)]
                 : Move.NONE;
 
-        scoreMoves(board, moves, ply, tableMove,
-                sideToMove, counterMoveHint);
+        scoreMoves(board, moves, ply, tableMove, sideToMove, counterMoveHint);
 
         int originalAlpha = alpha;
         int bestMove = Move.NONE;
@@ -347,9 +340,9 @@ public final class Search {
             selectBestMove(moves, ply, index);
 
             int move = moves.get(index);
-            boolean quiet = isQuiet(board, move);
+            boolean quiet = isQuiet(move);
 
-            // Futility pruning (near the leaves, non-PV, not in check)
+            // Futility pruning
             if (!isPvNode
                     && !inCheck
                     && depth <= 6
@@ -461,8 +454,7 @@ public final class Search {
             flag = TranspositionTable.EXACT;
         }
 
-        table.store(key, depth,
-                scoreToTable(bestScore, ply), flag, bestMove);
+        table.store(key, depth, scoreToTable(bestScore, ply), flag, bestMove);
 
         return bestScore;
     }
@@ -471,14 +463,9 @@ public final class Search {
     // Quiescence search with SEE pruning
     // -----------------------------------------------------------------------
 
-    private int quiescence(
-            Board board,
-            int ply,
-            int alpha,
-            int beta) {
-
+    private int quiescence(Board board, int ply, int alpha, int beta) {
         if (ply >= MAX_PLY - 1 || shouldStop()) {
-            return evaluator.evaluate(board);
+            return evaluate(board, ply);
         }
 
         nodes++;
@@ -489,7 +476,7 @@ public final class Search {
         int standPat = 0;
 
         if (!inCheck) {
-            standPat = evaluator.evaluate(board);
+            standPat = evaluate(board, ply);
 
             if (standPat >= beta) return standPat;
             if (standPat > alpha) alpha = standPat;
@@ -584,8 +571,7 @@ public final class Search {
                         ? 2_000_000 + seeScore
                         : 1_000_000 + seeScore;
             } else if (Move.isPromotion(move)) {
-                score = 1_900_000
-                        + PIECE_VALUE[Move.promotionType(move)];
+                score = 1_900_000 + PIECE_VALUE[Move.promotionType(move)];
             } else if (heuristics.isKiller(ply, move)) {
                 score = heuristics.killer(ply, 0) == move
                         ? 1_200_000
@@ -600,11 +586,7 @@ public final class Search {
         }
     }
 
-    private void selectBestMove(
-            MoveList moves,
-            int ply,
-            int startIndex) {
-
+    private void selectBestMove(MoveList moves, int ply, int startIndex) {
         int[] scores = moveScores[ply];
         int bestIndex = startIndex;
 
@@ -626,7 +608,34 @@ public final class Search {
     // Helpers
     // -----------------------------------------------------------------------
 
-    private boolean isQuiet(Board board, int move) {
+    /**
+     * Static evaluation with optional deterministic noise. The noise is a
+     * hash of the position key and ply, so the same position always gets the
+     * same perturbation inside one search and the result stays reproducible.
+     */
+    private int evaluate(Board board, int ply) {
+        int score = evaluator.evaluate(board);
+
+        if (evaluationNoiseCp == 0) {
+            return score;
+        }
+
+        long value = board.zobristKey()
+                ^ (0x9E3779B97F4A7C15L * (ply + 1L));
+        value ^= value >>> 33;
+        value *= 0xff51afd7ed558ccdL;
+        value ^= value >>> 33;
+        value *= 0xc4ceb9fe1a85ec53L;
+        value ^= value >>> 33;
+
+        int span = evaluationNoiseCp * 2 + 1;
+        int noise = (int) Math.floorMod(value, (long) span)
+                - evaluationNoiseCp;
+
+        return score + noise;
+    }
+
+    private boolean isQuiet(int move) {
         return !Move.isCapture(move) && !Move.isPromotion(move);
     }
 
@@ -669,8 +678,7 @@ public final class Search {
     }
 
     private long elapsedMillis() {
-        return Math.max(1L,
-                (System.nanoTime() - startNanos) / 1_000_000L);
+        return Math.max(1L, (System.nanoTime() - startNanos) / 1_000_000L);
     }
 
     private boolean isMateScore(int score) {

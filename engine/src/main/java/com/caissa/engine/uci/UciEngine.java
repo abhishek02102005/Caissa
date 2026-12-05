@@ -18,6 +18,7 @@ import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.PrintStream;
 import java.io.UncheckedIOException;
+import java.util.Random;
 
 /**
  * UCI protocol front end with an asynchronous search worker.
@@ -27,7 +28,7 @@ import java.io.UncheckedIOException;
  */
 public final class UciEngine {
     public static final String NAME = "Caissa";
-    public static final String VERSION = "0.2.0";
+    public static final String VERSION = "0.3.0";
     public static final String AUTHOR = "Abhishek";
 
     private static final int DEFAULT_HASH_MB = 64;
@@ -37,10 +38,13 @@ public final class UciEngine {
     private final MoveGenerator generator = new MoveGenerator();
     private final MoveList moves = new MoveList();
     private final TimeManager timeManager = new TimeManager();
+    private final Random strengthRandom = new Random(0xCA155AL);
 
     private Search search = new Search(DEFAULT_HASH_MB);
     private Board board = Board.startingPosition();
     private String currentPositionCommand = "position startpos";
+    private boolean limitStrength;
+    private int uciElo = StrengthProfile.MAX_ELO;
     private Thread searchThread;
 
     public UciEngine(BufferedReader reader, PrintStream writer) {
@@ -86,6 +90,7 @@ public final class UciEngine {
                     stopSearch();
                     search.clear();
                     board = Board.startingPosition();
+                    currentPositionCommand = "position startpos";
                 }
                 case "position" -> {
                     stopSearch();
@@ -117,6 +122,10 @@ public final class UciEngine {
         return true;
     }
 
+    // -----------------------------------------------------------------------
+    // Identification and options
+    // -----------------------------------------------------------------------
+
     private void identify() {
         writer.println("id name " + NAME + " " + VERSION);
         writer.println("id author " + AUTHOR);
@@ -125,6 +134,13 @@ public final class UciEngine {
                         + DEFAULT_HASH_MB + " min 1 max 4096");
         writer.println(
                 "option name Threads type spin default 1 min 1 max 64");
+        writer.println(
+                "option name UCI_LimitStrength type check default false");
+        writer.println(
+                "option name UCI_Elo type spin default "
+                        + StrengthProfile.MAX_ELO
+                        + " min " + StrengthProfile.MIN_ELO
+                        + " max " + StrengthProfile.MAX_ELO);
         writer.println(
                 "option name UCI_Chess960 type check default false");
         writer.println("uciok");
@@ -157,15 +173,33 @@ public final class UciEngine {
             return;
         }
 
+        String optionValue = value.toString().trim();
+
         if (name.equalsIgnoreCase("Hash")) {
             try {
-                search.setHashSize(
-                        Integer.parseInt(value.toString().trim()));
+                search.setHashSize(Integer.parseInt(optionValue));
             } catch (NumberFormatException ignored) {
                 writer.println("info string invalid Hash value");
             }
+        } else if (name.equalsIgnoreCase("UCI_LimitStrength")) {
+            limitStrength = optionValue.equalsIgnoreCase("true")
+                    || optionValue.equals("1")
+                    || optionValue.equalsIgnoreCase("yes");
+        } else if (name.equalsIgnoreCase("UCI_Elo")) {
+            try {
+                int requested = Integer.parseInt(optionValue);
+                uciElo = Math.max(
+                        StrengthProfile.MIN_ELO,
+                        Math.min(StrengthProfile.MAX_ELO, requested));
+            } catch (NumberFormatException ignored) {
+                writer.println("info string invalid UCI_Elo value");
+            }
         }
     }
+
+    // -----------------------------------------------------------------------
+    // Position handling
+    // -----------------------------------------------------------------------
 
     private void handlePosition(String[] tokens) {
         if (tokens.length < 2) {
@@ -218,6 +252,10 @@ public final class UciEngine {
         board = newBoard;
     }
 
+    /**
+     * Rebuilds the current position by replaying the stored position
+     * command, so the search board carries the full repetition history.
+     */
     private Board buildSearchBoard() {
         String[] tokens = currentPositionCommand.trim().split("\\s+");
 
@@ -283,28 +321,38 @@ public final class UciEngine {
             result = "ongoing";
         }
 
-        writer.println(result
-                + " check "
-                + board.inCheck(board.sideToMove()));
+        writer.println(result + " check " + board.inCheck(board.sideToMove()));
     }
+
+    // -----------------------------------------------------------------------
+    // Search control
+    // -----------------------------------------------------------------------
 
     private void handleGo(String[] tokens) {
         waitForSearch();
 
         GoParams params = parseGo(tokens);
-        SearchLimits limits = toLimits(params);
+        StrengthProfile strength = strengthProfile();
+        SearchLimits limits = toLimits(params, strength);
 
         Board searchBoard = buildSearchBoard();
 
         searchThread = new Thread(() -> {
+            search.setEvaluationNoiseCp(strength.evaluationNoiseCp());
+
             SearchResult result = search.search(
                     searchBoard,
                     limits,
                     this::printInfo);
 
-            String best = result.bestMove() == Move.NONE
+            int selectedMove = selectStrengthLimitedMove(
+                    searchBoard,
+                    result,
+                    strength);
+
+            String best = selectedMove == Move.NONE
                     ? "0000"
-                    : Move.toUci(result.bestMove());
+                    : Move.toUci(selectedMove);
 
             writer.println("bestmove " + best);
         }, "caissa-search");
@@ -347,9 +395,11 @@ public final class UciEngine {
         return params;
     }
 
-    private SearchLimits toLimits(GoParams params) {
+    private SearchLimits toLimits(GoParams params, StrengthProfile strength) {
+        long nodes = strength.applyNodeLimit(params.nodes);
+
         if (params.infinite) {
-            return new SearchLimits(0, 0L, params.nodes);
+            return new SearchLimits(strength.applyDepthLimit(0), 0L, nodes);
         }
 
         long budget = timeManager.computeBudgetMillis(
@@ -358,11 +408,87 @@ public final class UciEngine {
 
         int depth = params.depth;
 
-        if (depth == 0 && budget == 0L && params.nodes == 0L) {
+        if (depth == 0 && budget == 0L && nodes == 0L) {
             depth = 6;
         }
 
-        return new SearchLimits(depth, budget, params.nodes);
+        depth = strength.applyDepthLimit(depth);
+
+        return new SearchLimits(depth, budget, nodes);
+    }
+
+    private StrengthProfile strengthProfile() {
+        return limitStrength
+                ? StrengthProfile.forElo(uciElo)
+                : StrengthProfile.unlimited();
+    }
+
+    /**
+     * At limited strength, occasionally plays a plausible non-best move.
+     * Candidates are legal moves whose one-ply static score is within the
+     * profile's window of the best move's score.
+     */
+    private int selectStrengthLimitedMove(
+            Board searchBoard,
+            SearchResult result,
+            StrengthProfile strength) {
+
+        int bestMove = result.bestMove();
+
+        if (!strength.limited()
+                || bestMove == Move.NONE
+                || strength.alternativeMoveChancePercent() <= 0
+                || strengthRandom.nextInt(100)
+                        >= strength.alternativeMoveChancePercent()) {
+            return bestMove;
+        }
+
+        MoveGenerator localGenerator = new MoveGenerator();
+        MoveList legalMoves = new MoveList();
+        Evaluator localEvaluator = new Evaluator();
+
+        localGenerator.generateLegal(searchBoard, legalMoves);
+
+        if (legalMoves.size() <= 1) {
+            return bestMove;
+        }
+
+        int[] scores = new int[MoveList.MAX_MOVES];
+        int referenceScore = Integer.MIN_VALUE;
+
+        for (int index = 0; index < legalMoves.size(); index++) {
+            int move = legalMoves.get(index);
+
+            searchBoard.makeMove(move);
+            scores[index] = -localEvaluator.evaluate(searchBoard);
+            searchBoard.unmakeMove();
+
+            if (move == bestMove) {
+                referenceScore = scores[index];
+            }
+        }
+
+        if (referenceScore == Integer.MIN_VALUE) {
+            referenceScore = result.score();
+        }
+
+        int floor = referenceScore - strength.alternativeMoveWindowCp();
+        int[] candidates = new int[MoveList.MAX_MOVES];
+        int candidateCount = 0;
+
+        for (int index = 0; index < legalMoves.size(); index++) {
+            int move = legalMoves.get(index);
+
+            if (move != bestMove && scores[index] >= floor) {
+                candidates[candidateCount++] = move;
+            }
+        }
+
+        if (candidateCount == 0) {
+            return bestMove;
+        }
+
+        return candidates[strengthRandom.nextInt(candidateCount)];
     }
 
     private int nextInt(String[] tokens, int index) {
@@ -397,8 +523,7 @@ public final class UciEngine {
         builder.append(" score ").append(formatScore(info.score()));
         builder.append(" nodes ").append(info.nodes());
 
-        long nps = info.nodes() * 1000L
-                / Math.max(1L, info.timeMillis());
+        long nps = info.nodes() * 1000L / Math.max(1L, info.timeMillis());
 
         builder.append(" nps ").append(nps);
         builder.append(" time ").append(info.timeMillis());
@@ -432,10 +557,6 @@ public final class UciEngine {
         return "cp " + score;
     }
 
-    private void handleGoStopHelpers() {
-        // Reserved for future pondering helpers.
-    }
-
     private void stopSearch() {
         search.stop();
         waitForSearch();
@@ -454,6 +575,10 @@ public final class UciEngine {
 
         searchThread = null;
     }
+
+    // -----------------------------------------------------------------------
+    // Query commands
+    // -----------------------------------------------------------------------
 
     private void printLegalMoves() {
         generator.generateLegal(board, moves);

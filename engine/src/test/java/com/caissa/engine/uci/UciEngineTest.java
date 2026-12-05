@@ -124,6 +124,41 @@ class UciEngineTest {
     }
 
     @Test
+    void uciReportsStrengthOptions() {
+        String output = run("uci\nquit\n");
+
+        assertTrue(output.contains(
+                "option name UCI_LimitStrength type check default false"));
+        assertTrue(output.contains(
+                "option name UCI_Elo type spin default 3000 min 600 max 3000"));
+    }
+
+    @Test
+    void limitedStrengthCapsRequestedDepth() {
+        String output = run(
+                "setoption name UCI_LimitStrength value true\n"
+                        + "setoption name UCI_Elo value 600\n"
+                        + "position startpos\n"
+                        + "go depth 20\n"
+                        + "quit\n");
+
+        assertTrue(output.contains("info depth 1"));
+        assertTrue(output.contains("info depth 2"));
+        assertFalse(output.contains("info depth 3"));
+        assertTrue(output.contains("bestmove"));
+    }
+
+    @Test
+    void invalidEloDoesNotCrash() {
+        String output = run(
+                "setoption name UCI_Elo value banana\n"
+                        + "isready\nquit\n");
+
+        assertTrue(output.contains("info string invalid UCI_Elo value"));
+        assertTrue(output.contains("readyok"));
+    }
+
+    @Test
     void searchReturnsScoredInfoAndBestMove() {
         String output = run(
                 "position startpos\ngo depth 4\nquit\n");
