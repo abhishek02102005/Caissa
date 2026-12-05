@@ -17,3 +17,9 @@ training/checkpoints/
 # Local repository archives
 Caissa-current.zip
 *.zip.txt
+
+# Python
+.venv/
+__pycache__/
+.pytest_cache/
+*.pyc
