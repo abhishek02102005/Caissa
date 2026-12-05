@@ -26,6 +26,8 @@ class AppliedMove:
 class BoardModel:
     """Piece-placement model indexed from a1=0 through h8=63."""
 
+    START_FEN = START_FEN
+
     def __init__(self, fen: str = START_FEN) -> None:
         self._squares: list[str | None] = [None] * 64
         self.side_to_move = "w"
@@ -153,6 +155,9 @@ class BoardModel:
             self._squares[rook_target] = self._squares[rook_source]
             self._squares[rook_source] = None
 
+        is_capture = self._squares[target] is not None
+        is_pawn_move = piece.lower() == "p"
+
         self._squares[source] = None
 
         if promotion is not None:
@@ -160,7 +165,7 @@ class BoardModel:
 
         self._squares[target] = piece
 
-        if piece.lower() == "p" or self._squares[target] is not None:
+        if is_pawn_move or is_capture:
             self.halfmove_clock = 0
         else:
             self.halfmove_clock += 1

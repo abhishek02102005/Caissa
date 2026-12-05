@@ -87,3 +87,18 @@ def test_rejects_move_from_empty_square() -> None:
 
     with pytest.raises(ValueError):
         board.apply_uci_move("e3e4")
+
+
+def test_start_fen_is_exposed_on_class() -> None:
+    assert BoardModel.START_FEN.startswith("rnbqkbnr/pppppppp/")
+    assert BoardModel(BoardModel.START_FEN).piece_at("d1") == "Q"
+
+
+def test_halfmove_clock_resets_on_capture_and_pawn_move() -> None:
+    board = BoardModel("4k3/8/8/8/8/8/8/R3K2r w - - 5 1")
+    board.apply_uci_move("a1a2")
+    assert board.halfmove_clock == 6
+    board.apply_uci_move("h1h2")
+    assert board.halfmove_clock == 7
+    board.apply_uci_move("a2h2")
+    assert board.halfmove_clock == 0
