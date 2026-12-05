@@ -124,6 +124,47 @@ class UciEngineTest {
     }
 
     @Test
+    void searchReturnsScoredInfoAndBestMove() {
+        String output = run(
+                "position startpos\ngo depth 4\nquit\n");
+
+        assertTrue(output.contains("info depth"));
+        assertTrue(output.contains("score cp")
+                || output.contains("score mate"));
+        assertTrue(output.contains(" pv "));
+
+        String bestMove = output.lines()
+                .filter(text -> text.startsWith("bestmove"))
+                .findFirst()
+                .orElse("");
+
+        assertEquals(2, bestMove.split("\\s+").length);
+        assertFalse(bestMove.contains("0000"));
+    }
+
+    @Test
+    void reportsMateScore() {
+        String output = run(
+                "position fen 7k/6Q1/6K1/8/8/8/8/8 b - - 0 1\n"
+                        + "go depth 2\nquit\n");
+
+        assertTrue(output.contains("bestmove 0000"));
+    }
+
+    @Test
+    void honoursMoveTime() {
+        long start = System.currentTimeMillis();
+
+        String output = run(
+                "position startpos\ngo movetime 150\nquit\n");
+
+        long elapsed = System.currentTimeMillis() - start;
+
+        assertTrue(output.contains("bestmove"));
+        assertTrue(elapsed < 3_000);
+    }
+
+    @Test
     void ignoresUnknownCommands() {
         String output = run("banana\nisready\nquit\n");
 

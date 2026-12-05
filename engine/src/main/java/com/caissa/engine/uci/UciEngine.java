@@ -8,6 +8,11 @@ import com.caissa.engine.board.MoveList;
 import com.caissa.engine.board.Perft;
 import com.caissa.engine.board.Piece;
 import com.caissa.engine.board.Square;
+import com.caissa.engine.eval.Evaluator;
+import com.caissa.engine.search.Search;
+import com.caissa.engine.search.SearchInfo;
+import com.caissa.engine.search.SearchLimits;
+import com.caissa.engine.search.SearchResult;
 
 import java.io.BufferedReader;
 import java.io.IOException;
@@ -15,23 +20,27 @@ import java.io.PrintStream;
 import java.io.UncheckedIOException;
 
 /**
- * UCI protocol front end.
+ * UCI protocol front end with an asynchronous search worker.
  *
- * Stage 2A implements the protocol shell and the custom query commands.
- * Search is not connected yet, so "go" replies with the first legal move
- * and an explicit info string.
+ * The reader thread stays responsive during a search so that "stop" and
+ * "isready" are always answered promptly.
  */
 public final class UciEngine {
     public static final String NAME = "Caissa";
-    public static final String VERSION = "0.1.0";
+    public static final String VERSION = "0.2.0";
     public static final String AUTHOR = "Abhishek";
+
+    private static final int DEFAULT_HASH_MB = 64;
 
     private final BufferedReader reader;
     private final PrintStream writer;
     private final MoveGenerator generator = new MoveGenerator();
     private final MoveList moves = new MoveList();
+    private final TimeManager timeManager = new TimeManager();
 
+    private Search search = new Search(DEFAULT_HASH_MB);
     private Board board = Board.startingPosition();
+    private Thread searchThread;
 
     public UciEngine(BufferedReader reader, PrintStream writer) {
         this.reader = reader;
@@ -48,12 +57,11 @@ public final class UciEngine {
             }
         } catch (IOException exception) {
             throw new UncheckedIOException(exception);
+        } finally {
+            stopSearch();
         }
     }
 
-    /**
-     * Handles one command line. Returns false when the engine must exit.
-     */
     public boolean handle(String line) {
         if (line == null) {
             return false;
@@ -69,18 +77,31 @@ public final class UciEngine {
         try {
             switch (tokens[0]) {
                 case "uci" -> identify();
-                case "isready" -> writer.println("readyok");
-                case "ucinewgame" -> board = Board.startingPosition();
-                case "position" -> handlePosition(tokens);
-                case "go" -> handleGo();
-                case "stop" -> { }
+                case "isready" -> {
+                    waitForSearch();
+                    writer.println("readyok");
+                }
+                case "ucinewgame" -> {
+                    stopSearch();
+                    search.clear();
+                    board = Board.startingPosition();
+                }
+                case "position" -> {
+                    stopSearch();
+                    handlePosition(tokens);
+                }
+                case "setoption" -> handleSetOption(tokens);
+                case "go" -> handleGo(tokens);
+                case "stop" -> stopSearch();
                 case "ponderhit" -> { }
-                case "setoption" -> { }
                 case "legalmoves" -> printLegalMoves();
+                case "eval" -> writer.println(
+                        "score cp " + new Evaluator().evaluate(board));
                 case "fen" -> writer.println(board.toFen());
                 case "d" -> printBoard();
                 case "perft" -> handlePerft(tokens);
                 case "quit" -> {
+                    stopSearch();
                     return false;
                 }
                 default -> writer.println(
@@ -97,12 +118,50 @@ public final class UciEngine {
         writer.println("id name " + NAME + " " + VERSION);
         writer.println("id author " + AUTHOR);
         writer.println(
-                "option name Hash type spin default 64 min 1 max 4096");
+                "option name Hash type spin default "
+                        + DEFAULT_HASH_MB + " min 1 max 4096");
         writer.println(
                 "option name Threads type spin default 1 min 1 max 64");
         writer.println(
                 "option name UCI_Chess960 type check default false");
         writer.println("uciok");
+    }
+
+    private void handleSetOption(String[] tokens) {
+        String name = null;
+        StringBuilder value = new StringBuilder();
+        int index = 1;
+
+        while (index < tokens.length) {
+            if (tokens[index].equals("name") && index + 1 < tokens.length) {
+                name = tokens[index + 1];
+                index += 2;
+            } else if (tokens[index].equals("value")) {
+                index++;
+                while (index < tokens.length) {
+                    if (value.length() > 0) {
+                        value.append(' ');
+                    }
+                    value.append(tokens[index]);
+                    index++;
+                }
+            } else {
+                index++;
+            }
+        }
+
+        if (name == null) {
+            return;
+        }
+
+        if (name.equalsIgnoreCase("Hash")) {
+            try {
+                search.setHashSize(
+                        Integer.parseInt(value.toString().trim()));
+            } catch (NumberFormatException ignored) {
+                writer.println("info string invalid Hash value");
+            }
+        }
     }
 
     private void handlePosition(String[] tokens) {
@@ -156,18 +215,171 @@ public final class UciEngine {
         board = newBoard;
     }
 
-    private void handleGo() {
-        generator.generateLegal(board, moves);
+    private void handleGo(String[] tokens) {
+        waitForSearch();
 
-        if (moves.size() == 0) {
-            writer.println("bestmove 0000");
-            return;
+        GoParams params = parseGo(tokens);
+        SearchLimits limits = toLimits(params);
+
+        Board searchBoard = Board.fromFen(board.toFen());
+
+        searchThread = new Thread(() -> {
+            SearchResult result = search.search(
+                    searchBoard,
+                    limits,
+                    this::printInfo);
+
+            String best = result.bestMove() == Move.NONE
+                    ? "0000"
+                    : Move.toUci(result.bestMove());
+
+            writer.println("bestmove " + best);
+        }, "caissa-search");
+
+        searchThread.setDaemon(true);
+        searchThread.start();
+    }
+
+    private GoParams parseGo(String[] tokens) {
+        GoParams params = new GoParams();
+        int index = 1;
+
+        while (index < tokens.length) {
+            String token = tokens[index];
+
+            switch (token) {
+                case "depth" -> params.depth = nextInt(tokens, ++index);
+                case "movetime" ->
+                        params.moveTimeMillis = nextLong(tokens, ++index);
+                case "nodes" -> params.nodes = nextLong(tokens, ++index);
+                case "wtime" ->
+                        params.whiteTimeMillis = nextLong(tokens, ++index);
+                case "btime" ->
+                        params.blackTimeMillis = nextLong(tokens, ++index);
+                case "winc" ->
+                        params.whiteIncrementMillis =
+                                nextLong(tokens, ++index);
+                case "binc" ->
+                        params.blackIncrementMillis =
+                                nextLong(tokens, ++index);
+                case "movestogo" ->
+                        params.movesToGo = nextInt(tokens, ++index);
+                case "infinite" -> params.infinite = true;
+                default -> { }
+            }
+
+            index++;
         }
 
-        writer.println("info string search not implemented yet");
-        writer.println("info depth 1 score cp 0 nodes " + moves.size()
-                + " pv " + Move.toUci(moves.get(0)));
-        writer.println("bestmove " + Move.toUci(moves.get(0)));
+        return params;
+    }
+
+    private SearchLimits toLimits(GoParams params) {
+        if (params.infinite) {
+            return new SearchLimits(0, 0L, params.nodes);
+        }
+
+        long budget = timeManager.computeBudgetMillis(
+                params,
+                board.sideToMove());
+
+        int depth = params.depth;
+
+        if (depth == 0 && budget == 0L && params.nodes == 0L) {
+            depth = 6;
+        }
+
+        return new SearchLimits(depth, budget, params.nodes);
+    }
+
+    private int nextInt(String[] tokens, int index) {
+        if (index >= tokens.length) {
+            return 0;
+        }
+
+        try {
+            return Integer.parseInt(tokens[index]);
+        } catch (NumberFormatException exception) {
+            return 0;
+        }
+    }
+
+    private long nextLong(String[] tokens, int index) {
+        if (index >= tokens.length) {
+            return 0L;
+        }
+
+        try {
+            return Long.parseLong(tokens[index]);
+        } catch (NumberFormatException exception) {
+            return 0L;
+        }
+    }
+
+    private void printInfo(SearchInfo info) {
+        StringBuilder builder = new StringBuilder();
+        builder.append("info");
+        builder.append(" depth ").append(info.depth());
+        builder.append(" seldepth ").append(info.selectiveDepth());
+        builder.append(" score ").append(formatScore(info.score()));
+        builder.append(" nodes ").append(info.nodes());
+
+        long nps = info.nodes() * 1000L
+                / Math.max(1L, info.timeMillis());
+
+        builder.append(" nps ").append(nps);
+        builder.append(" time ").append(info.timeMillis());
+        builder.append(" hashfull ").append(info.hashFull());
+
+        int[] pv = info.principalVariation();
+
+        if (pv.length > 0) {
+            builder.append(" pv");
+            for (int move : pv) {
+                builder.append(' ').append(Move.toUci(move));
+            }
+        }
+
+        writer.println(builder);
+    }
+
+    private String formatScore(int score) {
+        int mateThreshold = Evaluator.MATE_SCORE - 1000;
+
+        if (score >= mateThreshold) {
+            int plies = Evaluator.MATE_SCORE - score;
+            return "mate " + (plies + 1) / 2;
+        }
+
+        if (score <= -mateThreshold) {
+            int plies = Evaluator.MATE_SCORE + score;
+            return "mate " + -((plies + 1) / 2);
+        }
+
+        return "cp " + score;
+    }
+
+    private void handleGoStopHelpers() {
+        // Reserved for future pondering helpers.
+    }
+
+    private void stopSearch() {
+        search.stop();
+        waitForSearch();
+    }
+
+    private void waitForSearch() {
+        Thread thread = searchThread;
+
+        if (thread != null && thread.isAlive()) {
+            try {
+                thread.join();
+            } catch (InterruptedException exception) {
+                Thread.currentThread().interrupt();
+            }
+        }
+
+        searchThread = null;
     }
 
     private void printLegalMoves() {
