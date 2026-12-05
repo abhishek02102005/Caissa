@@ -339,6 +339,11 @@ public final class Board {
             throw new IllegalStateException("Undo stack is empty");
         }
 
+        if (undoMoves[undoPly - 1] == Move.NONE) {
+            throw new IllegalStateException(
+                    "Top of undo stack is a null move; use unmakeNullMove");
+        }
+
         int index = --undoPly;
         int move = undoMoves[index];
         int capturedPiece = undoCaptured[index];
@@ -388,6 +393,49 @@ public final class Board {
         fullmoveNumber = undoFullmove[index];
 
         // Restore this last because piece operations above alter the key.
+        zobristKey = undoKeys[index];
+    }
+
+    /**
+     * Passes the turn without moving a piece. Used only by null-move
+     * pruning. Must never be called while the side to move is in check.
+     */
+    public void makeNullMove() {
+        if (undoPly >= MAX_UNDO) {
+            throw new IllegalStateException("Undo stack overflow");
+        }
+
+        saveUndo(Move.NONE, Piece.EMPTY);
+
+        if (enPassantSquare != Square.NONE) {
+            zobristKey ^= Zobrist.enPassantFile(
+                    Square.fileOf(enPassantSquare));
+            enPassantSquare = Square.NONE;
+        }
+
+        halfmoveClock++;
+
+        if (sideToMove == Colour.BLACK) {
+            fullmoveNumber++;
+        }
+
+        sideToMove = Colour.opposite(sideToMove);
+        zobristKey ^= Zobrist.sideToMove();
+    }
+
+    public void unmakeNullMove() {
+        if (undoPly == 0 || undoMoves[undoPly - 1] != Move.NONE) {
+            throw new IllegalStateException(
+                    "Top of undo stack is not a null move");
+        }
+
+        int index = --undoPly;
+
+        sideToMove = Colour.opposite(sideToMove);
+        castlingRights = undoCastling[index];
+        enPassantSquare = undoEnPassant[index];
+        halfmoveClock = undoHalfmove[index];
+        fullmoveNumber = undoFullmove[index];
         zobristKey = undoKeys[index];
     }
 

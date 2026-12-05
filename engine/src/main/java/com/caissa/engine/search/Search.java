@@ -1,6 +1,7 @@
 package com.caissa.engine.search;
 
 import com.caissa.engine.board.Board;
+import com.caissa.engine.board.Colour;
 import com.caissa.engine.board.Move;
 import com.caissa.engine.board.MoveGenerator;
 import com.caissa.engine.board.MoveList;
@@ -11,13 +12,18 @@ import java.util.Arrays;
 
 /**
  * Iterative-deepening negamax search with principal variation search,
- * quiescence, transposition-table cutoffs and basic move ordering.
+ * aspiration windows, null-move pruning, late move reductions, check
+ * extensions, killer and history ordering, quiescence and a transposition
+ * table.
  */
 public final class Search {
     private static final int MAX_PLY = 128;
     private static final int DEFAULT_MAX_DEPTH = 64;
     private static final int MATE_THRESHOLD =
             Evaluator.MATE_SCORE - MAX_PLY;
+
+    private static final int NULL_MOVE_REDUCTION = 3;
+    private static final int ASPIRATION_WINDOW = 25;
 
     private static final int[] PIECE_VALUE = {
             0, 100, 325, 335, 500, 975, 20_000
@@ -26,6 +32,7 @@ public final class Search {
     private final Evaluator evaluator = new Evaluator();
     private final MoveGenerator generator = new MoveGenerator();
     private final TranspositionTable table;
+    private final SearchHeuristics heuristics = new SearchHeuristics();
 
     private final MoveList[] moveLists = new MoveList[MAX_PLY];
     private final int[][] moveScores =
@@ -36,6 +43,8 @@ public final class Search {
 
     private final int[] principalVariationLength =
             new int[MAX_PLY];
+
+    private final int[] staticEval = new int[MAX_PLY];
 
     private volatile boolean stopRequested;
 
@@ -59,6 +68,7 @@ public final class Search {
 
     public void clear() {
         table.clear();
+        heuristics.clear();
     }
 
     public void stop() {
@@ -84,24 +94,20 @@ public final class Search {
                 ? Math.min(limits.depth(), MAX_PLY - 1)
                 : DEFAULT_MAX_DEPTH;
 
+        heuristics.clear();
+        table.newSearch();
+
         int completedDepth = 0;
         int bestMove = Move.NONE;
         int bestScore = 0;
         int[] bestLine = new int[0];
 
-        table.newSearch();
-
         for (int depth = 1; depth <= maximumDepth; depth++) {
             Arrays.fill(principalVariationLength, 0);
 
-            int score = principalVariationSearch(
-                    board,
-                    depth,
-                    0,
-                    -Evaluator.INFINITY,
-                    Evaluator.INFINITY);
+            int score = searchRoot(board, depth, bestScore);
 
-            if (stopRequested) {
+            if (stopRequested && depth > 1) {
                 break;
             }
 
@@ -117,18 +123,20 @@ public final class Search {
                 bestMove = bestLine[0];
             }
 
-            long elapsed = elapsedMillis();
-
             listener.onInfo(new SearchInfo(
                     depth,
                     selectiveDepth,
                     score,
                     nodes,
-                    elapsed,
+                    elapsedMillis(),
                     table.hashFull(),
                     bestLine.clone()));
 
             if (isMateScore(score)) {
+                break;
+            }
+
+            if (stopRequested) {
                 break;
             }
         }
@@ -154,12 +162,55 @@ public final class Search {
                 stopRequested);
     }
 
-    private int principalVariationSearch(
+    private int searchRoot(
+            Board board,
+            int depth,
+            int previousScore) {
+
+        if (depth <= 2 || isMateScore(previousScore)) {
+            return negamax(
+                    board,
+                    depth,
+                    0,
+                    -Evaluator.INFINITY,
+                    Evaluator.INFINITY,
+                    true);
+        }
+
+        int alpha = previousScore - ASPIRATION_WINDOW;
+        int beta = previousScore + ASPIRATION_WINDOW;
+        int window = ASPIRATION_WINDOW;
+
+        while (true) {
+            int score = negamax(board, depth, 0, alpha, beta, true);
+
+            if (stopRequested) {
+                return score;
+            }
+
+            if (score <= alpha) {
+                alpha = Math.max(
+                        -Evaluator.INFINITY,
+                        alpha - window);
+                window *= 2;
+            } else if (score >= beta) {
+                beta = Math.min(
+                        Evaluator.INFINITY,
+                        beta + window);
+                window *= 2;
+            } else {
+                return score;
+            }
+        }
+    }
+
+    private int negamax(
             Board board,
             int depth,
             int ply,
             int alpha,
-            int beta) {
+            int beta,
+            boolean canNull) {
 
         if (ply >= MAX_PLY - 1) {
             return evaluator.evaluate(board);
@@ -169,11 +220,12 @@ public final class Search {
             return 0;
         }
 
-        nodes++;
-        selectiveDepth = Math.max(selectiveDepth, ply);
         principalVariationLength[ply] = 0;
 
-        if (board.halfmoveClock() >= 100) {
+        boolean isRoot = ply == 0;
+        boolean isPvNode = beta - alpha > 1;
+
+        if (!isRoot && board.halfmoveClock() >= 100) {
             return 0;
         }
 
@@ -181,7 +233,9 @@ public final class Search {
             return quiescence(board, ply, alpha, beta);
         }
 
-        int originalAlpha = alpha;
+        nodes++;
+        selectiveDepth = Math.max(selectiveDepth, ply);
+
         long key = board.zobristKey();
         int tableIndex = table.find(key);
         int tableMove = Move.NONE;
@@ -189,7 +243,7 @@ public final class Search {
         if (tableIndex >= 0) {
             tableMove = table.move(tableIndex);
 
-            if (table.depth(tableIndex) >= depth) {
+            if (!isPvNode && table.depth(tableIndex) >= depth) {
                 int tableScore = scoreFromTable(
                         table.score(tableIndex),
                         ply);
@@ -212,17 +266,64 @@ public final class Search {
             }
         }
 
+        int sideToMove = board.sideToMove();
+        boolean inCheck = board.inCheck(sideToMove);
+
+        staticEval[ply] = inCheck
+                ? Evaluator.INFINITY
+                : evaluator.evaluate(board);
+
+        if (!isPvNode
+                && !inCheck
+                && depth <= 3
+                && staticEval[ply] - 120 * depth >= beta
+                && Math.abs(beta) < MATE_THRESHOLD) {
+            return staticEval[ply];
+        }
+
+        if (canNull
+                && !isPvNode
+                && !inCheck
+                && depth >= 3
+                && staticEval[ply] >= beta
+                && hasNonPawnMaterial(board, sideToMove)) {
+
+            int reduction = NULL_MOVE_REDUCTION
+                    + (depth >= 6 ? 1 : 0);
+
+            board.makeNullMove();
+
+            int nullScore = -negamax(
+                    board,
+                    depth - 1 - reduction,
+                    ply + 1,
+                    -beta,
+                    -beta + 1,
+                    false);
+
+            board.unmakeNullMove();
+
+            if (stopRequested) {
+                return 0;
+            }
+
+            if (nullScore >= beta) {
+                return nullScore >= MATE_THRESHOLD ? beta : nullScore;
+            }
+        }
+
         MoveList moves = moveLists[ply];
         generator.generateLegal(board, moves);
 
         if (moves.size() == 0) {
-            return board.inCheck(board.sideToMove())
+            return inCheck
                     ? -Evaluator.MATE_SCORE + ply
                     : 0;
         }
 
-        scoreMoves(board, moves, ply, tableMove);
+        scoreMoves(board, moves, ply, tableMove, sideToMove);
 
+        int originalAlpha = alpha;
         int bestMove = Move.NONE;
         int bestScore = -Evaluator.INFINITY;
         int searchedMoves = 0;
@@ -231,34 +332,70 @@ public final class Search {
             selectBestMove(moves, ply, index);
 
             int move = moves.get(index);
+            boolean quiet = isQuiet(board, move);
+
             board.makeMove(move);
+
+            boolean givesCheck = board.inCheck(board.sideToMove());
+            int extension = givesCheck ? 1 : 0;
+            int newDepth = depth - 1 + extension;
 
             int score;
 
             if (searchedMoves == 0) {
-                score = -principalVariationSearch(
+                score = -negamax(
                         board,
-                        depth - 1,
+                        newDepth,
                         ply + 1,
                         -beta,
-                        -alpha);
+                        -alpha,
+                        true);
             } else {
-                score = -principalVariationSearch(
+                int reduction = 0;
+
+                if (depth >= 3
+                        && quiet
+                        && !inCheck
+                        && !givesCheck
+                        && searchedMoves >= 3) {
+
+                    reduction = 1 + (searchedMoves >= 6 ? 1 : 0);
+
+                    if (isPvNode && reduction > 0) {
+                        reduction--;
+                    }
+                }
+
+                score = -negamax(
                         board,
-                        depth - 1,
+                        newDepth - reduction,
                         ply + 1,
                         -alpha - 1,
-                        -alpha);
+                        -alpha,
+                        true);
+
+                if (!stopRequested
+                        && reduction > 0
+                        && score > alpha) {
+                    score = -negamax(
+                            board,
+                            newDepth,
+                            ply + 1,
+                            -alpha - 1,
+                            -alpha,
+                            true);
+                }
 
                 if (!stopRequested
                         && score > alpha
                         && score < beta) {
-                    score = -principalVariationSearch(
+                    score = -negamax(
                             board,
-                            depth - 1,
+                            newDepth,
                             ply + 1,
                             -beta,
-                            -alpha);
+                            -alpha,
+                            true);
                 }
             }
 
@@ -281,6 +418,13 @@ public final class Search {
             }
 
             if (alpha >= beta) {
+                if (quiet) {
+                    heuristics.addKiller(ply, move);
+                    heuristics.addHistory(
+                            SearchHeuristics.colourIndex(sideToMove),
+                            move,
+                            depth);
+                }
                 break;
             }
         }
@@ -342,7 +486,7 @@ public final class Search {
                     : 0;
         }
 
-        scoreMoves(board, moves, ply, Move.NONE);
+        scoreMoves(board, moves, ply, Move.NONE, board.sideToMove());
 
         for (int index = 0; index < moves.size(); index++) {
             selectBestMove(moves, ply, index);
@@ -386,19 +530,19 @@ public final class Search {
             Board board,
             MoveList moves,
             int ply,
-            int tableMove) {
+            int tableMove,
+            int sideToMove) {
 
         int[] scores = moveScores[ply];
+        int colourIndex = SearchHeuristics.colourIndex(sideToMove);
 
         for (int index = 0; index < moves.size(); index++) {
             int move = moves.get(index);
             int score = 0;
 
             if (move == tableMove) {
-                score += 2_000_000;
-            }
-
-            if (Move.isCapture(move)) {
+                score = 3_000_000;
+            } else if (Move.isCapture(move)) {
                 int victim;
 
                 if (Move.flag(move) == Move.EN_PASSANT) {
@@ -413,14 +557,18 @@ public final class Search {
                 int attacker = Piece.typeOf(
                         board.pieceAt(Move.from(move)));
 
-                score += 1_000_000
+                score = 2_000_000
                         + PIECE_VALUE[victim] * 16
                         - PIECE_VALUE[attacker];
-            }
-
-            if (Move.isPromotion(move)) {
-                score += 800_000
+            } else if (Move.isPromotion(move)) {
+                score = 1_800_000
                         + PIECE_VALUE[Move.promotionType(move)];
+            } else if (heuristics.isKiller(ply, move)) {
+                score = heuristics.killer(ply, 0) == move
+                        ? 1_200_000
+                        : 1_100_000;
+            } else {
+                score = heuristics.historyScore(colourIndex, move);
             }
 
             scores[index] = score;
@@ -453,6 +601,17 @@ public final class Search {
         }
     }
 
+    private boolean isQuiet(Board board, int move) {
+        return !Move.isCapture(move) && !Move.isPromotion(move);
+    }
+
+    private boolean hasNonPawnMaterial(Board board, int colour) {
+        return board.pieces(Piece.make(colour, Piece.KNIGHT)) != 0L
+                || board.pieces(Piece.make(colour, Piece.BISHOP)) != 0L
+                || board.pieces(Piece.make(colour, Piece.ROOK)) != 0L
+                || board.pieces(Piece.make(colour, Piece.QUEEN)) != 0L;
+    }
+
     private void updatePrincipalVariation(int ply, int move) {
         principalVariation[ply][0] = move;
 
@@ -480,7 +639,7 @@ public final class Search {
             return true;
         }
 
-        if ((nodes & 1_023L) == 0L
+        if ((nodes & 2_047L) == 0L
                 && System.nanoTime() >= deadlineNanos) {
             stopRequested = true;
             return true;
