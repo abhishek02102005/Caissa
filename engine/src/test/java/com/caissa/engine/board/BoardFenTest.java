@@ -27,7 +27,8 @@ class BoardFenTest {
             Board.START_FEN,
             "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
             "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
-            "rnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPP1PPP/RNBQKBNR w KQkq c6 0 2"
+            "rnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPP1PPP/RNBQKBNR w KQkq c6 0 2",
+            "rnbqkbn1/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBN1 w Qq - 0 1"
         };
 
         for (String fen : fens) {
@@ -47,24 +48,49 @@ class BoardFenTest {
     }
 
     @Test
-    void rejectsInvalidFen() {
-        assertThrows(
-                IllegalArgumentException.class,
+    void rejectsMalformedFen() {
+        assertThrows(IllegalArgumentException.class,
                 () -> Board.fromFen("not a fen"));
 
-        assertThrows(
-                IllegalArgumentException.class,
+        // Missing clock fields
+        assertThrows(IllegalArgumentException.class,
                 () -> Board.fromFen(
                         "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq -"));
 
-        assertThrows(
-                IllegalArgumentException.class,
+        // First rank has only seven files
+        assertThrows(IllegalArgumentException.class,
+                () -> Board.fromFen(
+                        "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBN w KQkq - 0 1"));
+
+        // First rank has nine files
+        assertThrows(IllegalArgumentException.class,
+                () -> Board.fromFen(
+                        "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR1 w KQkq - 0 1"));
+
+        // No kings
+        assertThrows(IllegalArgumentException.class,
+                () -> Board.fromFen("8/8/8/8/8/8/8/8 w - - 0 1"));
+
+        // Pawn on the back rank
+        assertThrows(IllegalArgumentException.class,
+                () -> Board.fromFen("4k2P/8/8/8/8/8/8/4K3 w - - 0 1"));
+
+        // En passant square on the wrong rank for the side to move
+        assertThrows(IllegalArgumentException.class,
+                () -> Board.fromFen(
+                        "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR w KQkq e3 0 1"));
+    }
+
+    @Test
+    void rejectsCastlingRightsWithoutPieces() {
+        // White kingside right but no rook on h1
+        assertThrows(IllegalArgumentException.class,
                 () -> Board.fromFen(
                         "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBN1 w KQkq - 0 1"));
 
-        assertThrows(
-                IllegalArgumentException.class,
+        // Black queenside right but king has left e8
+        assertThrows(IllegalArgumentException.class,
                 () -> Board.fromFen(
-                        "8/8/8/8/8/8/8/8 w - - 0 1"));
+                        "r2qkbnr/8/8/8/8/8/8/R3K2R w KQq - 0 1".replace("r2qkbnr", "r2q1bnr").replace("/8/8/8/8/8/8/", "/4k3/8/8/8/8/8/")));
     }
 }

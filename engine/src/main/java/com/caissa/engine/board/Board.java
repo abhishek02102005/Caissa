@@ -160,6 +160,30 @@ public final class Board {
             throw new IllegalArgumentException(
                     "Pawns may not occupy the first or last rank");
         }
+
+        validateCastlingRights();
+    }
+
+    private void validateCastlingRights() {
+        requireCastlingPieces(CastlingRights.WHITE_KING_SIDE,
+                Piece.WHITE_KING, Square.E1, Piece.WHITE_ROOK, Square.H1, 'K');
+        requireCastlingPieces(CastlingRights.WHITE_QUEEN_SIDE,
+                Piece.WHITE_KING, Square.E1, Piece.WHITE_ROOK, Square.A1, 'Q');
+        requireCastlingPieces(CastlingRights.BLACK_KING_SIDE,
+                Piece.BLACK_KING, Square.E8, Piece.BLACK_ROOK, Square.H8, 'k');
+        requireCastlingPieces(CastlingRights.BLACK_QUEEN_SIDE,
+                Piece.BLACK_KING, Square.E8, Piece.BLACK_ROOK, Square.A8, 'q');
+    }
+
+    private void requireCastlingPieces(int flag, int king, int kingSquare,
+                                       int rook, int rookSquare, char symbol) {
+        if (CastlingRights.has(castlingRights, flag)
+                && (pieces[kingSquare] != king || pieces[rookSquare] != rook)) {
+            throw new IllegalArgumentException(
+                    "Castling right '" + symbol + "' requires king on "
+                    + Square.format(kingSquare) + " and rook on "
+                    + Square.format(rookSquare));
+        }
     }
 
     public int pieceAt(int square) {
