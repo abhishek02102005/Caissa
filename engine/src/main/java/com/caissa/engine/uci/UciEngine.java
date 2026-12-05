@@ -40,6 +40,7 @@ public final class UciEngine {
 
     private Search search = new Search(DEFAULT_HASH_MB);
     private Board board = Board.startingPosition();
+    private String currentPositionCommand = "position startpos";
     private Thread searchThread;
 
     public UciEngine(BufferedReader reader, PrintStream writer) {
@@ -88,6 +89,7 @@ public final class UciEngine {
                 }
                 case "position" -> {
                     stopSearch();
+                    currentPositionCommand = trimmed;
                     handlePosition(tokens);
                 }
                 case "setoption" -> handleSetOption(tokens);
@@ -95,6 +97,7 @@ public final class UciEngine {
                 case "stop" -> stopSearch();
                 case "ponderhit" -> { }
                 case "legalmoves" -> printLegalMoves();
+                case "status" -> printStatus();
                 case "eval" -> writer.println(
                         "score cp " + new Evaluator().evaluate(board));
                 case "fen" -> writer.println(board.toFen());
@@ -215,13 +218,83 @@ public final class UciEngine {
         board = newBoard;
     }
 
+    private Board buildSearchBoard() {
+        String[] tokens = currentPositionCommand.trim().split("\\s+");
+
+        if (tokens.length == 0 || !tokens[0].equals("position")) {
+            return Board.fromFen(board.toFen());
+        }
+
+        Board replayBoard;
+        int index;
+
+        if (tokens.length >= 2 && tokens[1].equals("startpos")) {
+            replayBoard = Board.startingPosition();
+            index = 2;
+        } else if (tokens.length >= 2 && tokens[1].equals("fen")) {
+            StringBuilder fen = new StringBuilder();
+            index = 2;
+
+            while (index < tokens.length
+                    && !tokens[index].equals("moves")) {
+                if (fen.length() > 0) {
+                    fen.append(' ');
+                }
+                fen.append(tokens[index]);
+                index++;
+            }
+
+            replayBoard = Board.fromFen(fen.toString());
+        } else {
+            return Board.fromFen(board.toFen());
+        }
+
+        if (index < tokens.length && tokens[index].equals("moves")) {
+            index++;
+
+            for (; index < tokens.length; index++) {
+                int move = generator.parseUciMove(replayBoard, tokens[index]);
+
+                if (move == Move.NONE) {
+                    return Board.fromFen(board.toFen());
+                }
+
+                replayBoard.makeMove(move);
+            }
+        }
+
+        return replayBoard;
+    }
+
+    private void printStatus() {
+        generator.generateLegal(board, moves);
+
+        String result;
+
+        if (board.isDrawByFiftyMoveRule()) {
+            result = "draw_50move";
+        } else if (board.isThreefoldRepetition()) {
+            result = "draw_repetition";
+        } else if (moves.size() == 0) {
+            result = board.inCheck(board.sideToMove())
+                    ? "checkmate"
+                    : "stalemate";
+        } else {
+            result = "ongoing";
+        }
+
+        writer.println(result
+                + " check "
+                + board.inCheck(board.sideToMove()));
+    }
+
     private void handleGo(String[] tokens) {
         waitForSearch();
 
         GoParams params = parseGo(tokens);
         SearchLimits limits = toLimits(params);
 
-        Board searchBoard = Board.fromFen(board.toFen());
+        Board searchBoard = buildSearchBoard();
 
         searchThread = new Thread(() -> {
             SearchResult result = search.search(

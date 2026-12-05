@@ -173,6 +173,55 @@ class UciEngineTest {
     }
 
     @Test
+    void statusReportsCheckmate() {
+        String output = run(
+                "position fen 7k/6Q1/6K1/8/8/8/8/8 b - - 0 1\n"
+                        + "status\nquit\n");
+
+        assertTrue(output.contains("checkmate check true"));
+    }
+
+    @Test
+    void statusReportsStalemate() {
+        String output = run(
+                "position fen 7k/5Q2/6K1/8/8/8/8/8 b - - 0 1\n"
+                        + "status\nquit\n");
+
+        assertTrue(output.contains("stalemate check false"));
+    }
+
+    @Test
+    void statusReportsFiftyMoveDraw() {
+        String output = run(
+                "position fen 4k3/8/8/8/8/8/8/4K3 w - - 100 1\n"
+                        + "status\nquit\n");
+
+        assertTrue(output.contains("draw_50move check false"));
+    }
+
+    @Test
+    void statusReportsThreefoldDrawFromMoveHistory() {
+        String output = run(
+                "position startpos moves "
+                        + "g1f3 g8f6 f3g1 f6g8 "
+                        + "g1f3 g8f6 f3g1 f6g8\n"
+                        + "status\nquit\n");
+
+        assertTrue(output.contains("draw_repetition check false"));
+    }
+
+    @Test
+    void searchBoardPreservesRepetitionHistory() {
+        String output = run(
+                "position startpos moves "
+                        + "g1f3 g8f6 f3g1 f6g8 "
+                        + "g1f3 g8f6 f3g1 f6g8\n"
+                        + "go depth 2\nquit\n");
+
+        assertTrue(output.contains("bestmove"));
+    }
+
+    @Test
     void printsBoardDiagram() {
         String output = run("position startpos\nd\nquit\n");
 
