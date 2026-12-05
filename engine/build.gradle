@@ -50,3 +50,7 @@ tasks.register('perftSuite', Test) {
         showStandardStreams = true
     }
 }
+
+tasks.named('run') {
+    standardInput = System.in
+}

@@ -2,6 +2,12 @@ package com.caissa.engine;
 
 import com.caissa.engine.board.Board;
 import com.caissa.engine.board.Perft;
+import com.caissa.engine.uci.UciEngine;
+
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.io.PrintStream;
+import java.nio.charset.StandardCharsets;
 
 public final class Main {
     private Main() {
@@ -9,16 +15,14 @@ public final class Main {
 
     public static void main(String[] args) {
         if (args.length == 0) {
-            System.out.println("Caissa Engine");
-            System.out.println("Commands:");
-            System.out.println("  perft <depth>");
-            System.out.println("  divide <depth>");
-            System.out.println("  perft-fen <depth> <fen>");
+            runUci();
             return;
         }
 
         try {
             switch (args[0]) {
+                case "uci" -> runUci();
+
                 case "perft" -> runPerft(
                         Board.startingPosition(),
                         parseDepth(args, 1),
@@ -61,6 +65,16 @@ public final class Main {
         }
     }
 
+    private static void runUci() {
+        BufferedReader reader = new BufferedReader(
+                new InputStreamReader(System.in, StandardCharsets.UTF_8));
+
+        PrintStream writer = new PrintStream(
+                System.out, true, StandardCharsets.UTF_8);
+
+        new UciEngine(reader, writer).run();
+    }
+
     private static int parseDepth(String[] args, int index) {
         if (args.length <= index) {
             throw new IllegalArgumentException("Missing depth");
@@ -94,13 +108,13 @@ public final class Main {
         }
 
         long nodes = perft.run(board, depth);
-        long elapsedNanos = System.nanoTime() - start;
-        long elapsedMillis = Math.max(1L, elapsedNanos / 1_000_000L);
-        long nodesPerSecond = nodes * 1_000L / elapsedMillis;
+        long elapsedMillis = Math.max(
+                1L,
+                (System.nanoTime() - start) / 1_000_000L);
 
         System.out.println("Depth: " + depth);
         System.out.println("Nodes: " + nodes);
         System.out.println("Time: " + elapsedMillis + " ms");
-        System.out.println("NPS: " + nodesPerSecond);
+        System.out.println("NPS: " + (nodes * 1000L / elapsedMillis));
     }
 }

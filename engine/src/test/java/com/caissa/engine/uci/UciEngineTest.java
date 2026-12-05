@@ -1,0 +1,142 @@
+package com.caissa.engine.uci;
+
+import org.junit.jupiter.api.Test;
+
+import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
+import java.io.PrintStream;
+import java.io.StringReader;
+import java.nio.charset.StandardCharsets;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+class UciEngineTest {
+    private String run(String input) {
+        ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+        PrintStream writer = new PrintStream(
+                buffer, true, StandardCharsets.UTF_8);
+
+        BufferedReader reader = new BufferedReader(
+                new StringReader(input));
+
+        new UciEngine(reader, writer).run();
+
+        return buffer.toString(StandardCharsets.UTF_8);
+    }
+
+    @Test
+    void identifiesItself() {
+        String output = run("uci\nquit\n");
+
+        assertTrue(output.contains("id name Caissa"));
+        assertTrue(output.contains("id author"));
+        assertTrue(output.contains("option name Hash"));
+        assertTrue(output.contains("uciok"));
+    }
+
+    @Test
+    void answersIsReady() {
+        assertTrue(run("isready\nquit\n").contains("readyok"));
+    }
+
+    @Test
+    void appliesMovesFromStartPosition() {
+        String output = run(
+                "position startpos moves e2e4 e7e5\nfen\nquit\n");
+
+        assertTrue(output.contains(
+                "rnbqkbnr/pppp1ppp/8/4p3/4P3/8/"
+                        + "PPPP1PPP/RNBQKBNR w KQkq e6 0 2"));
+    }
+
+    @Test
+    void acceptsFenPositions() {
+        String fen = "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1";
+        String output = run("position fen " + fen + "\nfen\nquit\n");
+
+        assertTrue(output.contains(fen));
+    }
+
+    @Test
+    void acceptsFenWithMoves() {
+        String output = run(
+                "position fen rnbqkbnr/pppppppp/8/8/8/8/"
+                        + "PPPPPPPP/RNBQKBNR w KQkq - 0 1 moves d2d4\n"
+                        + "fen\nquit\n");
+
+        assertTrue(output.contains("3P4"));
+        assertTrue(output.contains(" b KQkq d3 0 1"));
+    }
+
+    @Test
+    void reportsIllegalMoves() {
+        String output = run(
+                "position startpos moves e2e5\nquit\n");
+
+        assertTrue(output.contains("illegal move: e2e5"));
+    }
+
+    @Test
+    void listsLegalMoves() {
+        String output = run("position startpos\nlegalmoves\nquit\n");
+
+        String line = output.lines()
+                .filter(text -> text.contains("e2e4"))
+                .findFirst()
+                .orElse("");
+
+        assertEquals(20, line.trim().split("\\s+").length);
+        assertTrue(line.contains("g1f3"));
+    }
+
+    @Test
+    void runsPerftFromCurrentPosition() {
+        String output = run(
+                "position startpos\nperft 4\nquit\n");
+
+        assertTrue(output.contains("Nodes: 197281"));
+    }
+
+    @Test
+    void returnsALegalBestMove() {
+        String output = run("position startpos\ngo\nquit\n");
+
+        String bestMove = output.lines()
+                .filter(text -> text.startsWith("bestmove"))
+                .findFirst()
+                .orElse("");
+
+        assertFalse(bestMove.isEmpty());
+        assertEquals(2, bestMove.split("\\s+").length);
+    }
+
+    @Test
+    void resetsOnNewGame() {
+        String output = run(
+                "position startpos moves e2e4\n"
+                        + "ucinewgame\nfen\nquit\n");
+
+        assertTrue(output.contains(
+                "rnbqkbnr/pppppppp/8/8/8/8/"
+                        + "PPPPPPPP/RNBQKBNR w KQkq - 0 1"));
+    }
+
+    @Test
+    void ignoresUnknownCommands() {
+        String output = run("banana\nisready\nquit\n");
+
+        assertTrue(output.contains("unknown command: banana"));
+        assertTrue(output.contains("readyok"));
+    }
+
+    @Test
+    void printsBoardDiagram() {
+        String output = run("position startpos\nd\nquit\n");
+
+        assertTrue(output.contains("a b c d e f g h"));
+        assertTrue(output.contains("Fen: "));
+        assertTrue(output.contains("Side: white"));
+    }
+}
