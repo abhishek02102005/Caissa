@@ -34,8 +34,8 @@ from caissa_gui.notation import (
     export_pgn,
     format_move_list,
     material_summary,
-    move_to_simple_san,
 )
+from caissa_gui.san import parse_pgn_moves, to_san
 from caissa_gui.time_control import TIME_CONTROLS, TimeControl
 
 
@@ -146,6 +146,9 @@ class MainWindow(QMainWindow):
         export_pgn_button = QPushButton("Export PGN")
         export_pgn_button.clicked.connect(self._export_pgn)
 
+        import_pgn_button = QPushButton("Import PGN")
+        import_pgn_button.clicked.connect(self._import_pgn)
+
         resign_button = QPushButton("Resign")
         resign_button.clicked.connect(self._resign_game)
 
@@ -167,6 +170,7 @@ class MainWindow(QMainWindow):
         panel_layout.addWidget(flip_board)
         panel_layout.addWidget(engine_move)
         panel_layout.addWidget(export_pgn_button)
+        panel_layout.addWidget(import_pgn_button)
         panel_layout.addWidget(resign_button)
         panel_layout.addWidget(draw_button)
 
@@ -397,7 +401,8 @@ class MainWindow(QMainWindow):
         side = self.model.side_to_move
         move_number = self.model.fullmove_number
         captured = captured_piece_for_move(self.model, move)
-        notation = move_to_simple_san(self.model, move)
+        san_before = self.model  # snapshot for notation
+        base_san = to_san(self.model, move)
 
         try:
             self.model.apply_uci_move(move)
@@ -419,14 +424,15 @@ class MainWindow(QMainWindow):
 
         self._sync_position()
 
-        # Add check/mate suffix after asking the engine for the resulting state.
-        if self.status_label.text().endswith("(in check)"):
-            notation = move_to_simple_san(BoardModel.START_FEN and self._board_before_suffix_fallback(move), move)
+        status = self.status_label.text()
+        gives_mate = status == "Checkmate"
+        gives_check = "in check" in status
 
-        if self.game_over and self.status_label.text() == "Checkmate":
-            notation = notation + "#"
-        elif "in check" in self.status_label.text():
-            notation = notation + "+"
+        notation = base_san
+        if gives_mate:
+            notation += "#"
+        elif gives_check:
+            notation += "+"
 
         self.move_records.append(
             MoveRecord(
@@ -435,22 +441,14 @@ class MainWindow(QMainWindow):
                 move=move,
                 notation=notation,
                 captured_piece=captured,
-                gives_check=notation.endswith("+"),
-                gives_mate=notation.endswith("#"),
+                gives_check=gives_check,
+                gives_mate=gives_mate,
             )
         )
 
         who = "Caissa" if by_engine else "You"
         self.square_label.setText(f"{who} played {move}")
         self._refresh_side_panel()
-
-    def _board_before_suffix_fallback(self, _move: str) -> BoardModel:
-        # Kept separate so the suffix branch never crashes. Full SAN
-        # disambiguation will replace this later.
-        replay = BoardModel()
-        for played in self.move_history[:-1]:
-            replay.apply_uci_move(played)
-        return replay
 
     def _start_engine_move(self) -> None:
         if self.engine is None or self.game_over or self._engine_busy():
@@ -624,6 +622,70 @@ class MainWindow(QMainWindow):
 
         self.game_over_announced = True
         QMessageBox.information(self, "Game over", message)
+
+    def _san_to_uci(self, san: str) -> str | None:
+        """Resolve a SAN token to a legal UCI move in the current position."""
+
+        if self.engine is None:
+            return None
+
+        self.engine.set_position(moves=self.move_history)
+        legal = self.engine.legal_moves()
+        cleaned = san.replace("+", "").replace("#", "")
+
+        for candidate in legal:
+            produced = to_san(self.model, candidate)
+            if produced.replace("+", "").replace("#", "") == cleaned:
+                return candidate
+
+        return None
+
+    def _import_pgn(self) -> None:
+        if self.engine is None:
+            return
+
+        if self._engine_busy():
+            self.square_label.setText("Wait for Caissa to finish thinking")
+            return
+
+        path, _filter = QFileDialog.getOpenFileName(
+            self,
+            "Import PGN",
+            str(Path.home() / "Documents"),
+            "PGN files (*.pgn);;All files (*)",
+        )
+
+        if not path:
+            return
+
+        try:
+            pgn_text = Path(path).read_text(encoding="utf-8")
+        except OSError as error:
+            QMessageBox.warning(self, "Import failed", str(error))
+            return
+
+        tokens = parse_pgn_moves(pgn_text)
+
+        if not tokens:
+            QMessageBox.information(self, "Import PGN", "No moves found in file.")
+            return
+
+        self._new_game()
+
+        for token in tokens:
+            uci = self._san_to_uci(token)
+            if uci is None:
+                QMessageBox.warning(
+                    self,
+                    "Import stopped",
+                    f"Could not play move: {token}",
+                )
+                break
+            self._play_move(uci, by_engine=True)
+            if self.game_over:
+                break
+
+        self.square_label.setText(f"Imported {len(self.move_records)} moves")
 
     def _export_pgn(self) -> None:
         if not self.move_records:
