@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 from pathlib import Path
 
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import (
     QComboBox,
@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMessageBox,
     QPushButton,
+    QScrollArea,
     QVBoxLayout,
     QWidget,
 )
@@ -36,6 +37,8 @@ from caissa_gui.notation import (
     material_summary,
 )
 from caissa_gui.san import parse_pgn_moves, to_san
+from caissa_gui.settings_store import GuiSettings, SettingsStore
+from caissa_gui.storage import GameStore, NewGameRecord
 from caissa_gui.time_control import TIME_CONTROLS, TimeControl
 
 
@@ -71,17 +74,24 @@ class MainWindow(QMainWindow):
 
         self.white_clock_label = QLabel("White  --:--")
         self.white_clock_label.setObjectName("clock")
+        self.white_clock_label.setMinimumHeight(56)
+
         self.black_clock_label = QLabel("Black  --:--")
         self.black_clock_label.setObjectName("clock")
+        self.black_clock_label.setMinimumHeight(56)
 
         self.move_list = QListWidget()
         self.move_list.setObjectName("moveList")
+        self.move_list.setMinimumHeight(180)
         self.white_captures = QLabel("White captured: -")
         self.white_captures.setObjectName("muted")
         self.black_captures = QLabel("Black captured: -")
         self.black_captures.setObjectName("muted")
         self.material_label = QLabel("Material: equal")
         self.material_label.setObjectName("muted")
+
+        self.recent_games_box = QComboBox()
+        self.recent_games_box.addItem("Recent games", None)
 
         self.engine: UciEngine | None = None
         self.move_history: list[str] = []
@@ -97,6 +107,11 @@ class MainWindow(QMainWindow):
         self.game_over = False
         self.game_over_announced = False
         self.result = "*"
+        self._game_saved = False
+        self._game_saved = False
+
+        self.settings_store = SettingsStore()
+        self.game_store = GameStore()
 
         self.setWindowTitle("Caissa")
         self.resize(1120, 800)
@@ -105,6 +120,15 @@ class MainWindow(QMainWindow):
         self._build_ui()
         self._build_actions()
         self._apply_style()
+        self._load_settings_into_controls()
+        self._refresh_recent_games()
+
+        self.time_control_box.currentIndexChanged.connect(
+            lambda _index: self._save_settings_from_controls()
+        )
+        self.movetime_box.currentIndexChanged.connect(
+            lambda _index: self._save_settings_from_controls()
+        )
 
         self.board.square_clicked.connect(self._square_clicked)
 
@@ -123,7 +147,8 @@ class MainWindow(QMainWindow):
         root.addWidget(self.board, 1)
 
         panel = QWidget()
-        panel.setFixedWidth(310)
+        panel.setObjectName("sidePanel")
+        panel.setMinimumWidth(320)
         panel_layout = QVBoxLayout(panel)
         panel_layout.setContentsMargins(8, 8, 8, 8)
         panel_layout.setSpacing(10)
@@ -149,6 +174,9 @@ class MainWindow(QMainWindow):
         import_pgn_button = QPushButton("Import PGN")
         import_pgn_button.clicked.connect(self._import_pgn)
 
+        load_recent_button = QPushButton("Load recent")
+        load_recent_button.clicked.connect(self._load_selected_recent_game)
+
         resign_button = QPushButton("Resign")
         resign_button.clicked.connect(self._resign_game)
 
@@ -171,6 +199,8 @@ class MainWindow(QMainWindow):
         panel_layout.addWidget(engine_move)
         panel_layout.addWidget(export_pgn_button)
         panel_layout.addWidget(import_pgn_button)
+        panel_layout.addWidget(self.recent_games_box)
+        panel_layout.addWidget(load_recent_button)
         panel_layout.addWidget(resign_button)
         panel_layout.addWidget(draw_button)
 
@@ -191,7 +221,19 @@ class MainWindow(QMainWindow):
         note.setWordWrap(True)
         panel_layout.addWidget(note)
 
-        root.addWidget(panel)
+        # The controls exceed the height of smaller displays, so the
+        # complete side panel must scroll instead of compressing its widgets.
+        panel.setMinimumHeight(panel_layout.sizeHint().height())
+
+        panel_scroll = QScrollArea()
+        panel_scroll.setObjectName("sideScroll")
+        panel_scroll.setWidgetResizable(True)
+        panel_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        panel_scroll.setWidget(panel)
+        panel_scroll.setMinimumWidth(340)
+        panel_scroll.setMaximumWidth(370)
+
+        root.addWidget(panel_scroll)
         self.setCentralWidget(central)
 
     def _build_actions(self) -> None:
@@ -232,6 +274,7 @@ class MainWindow(QMainWindow):
 
     def _flip_board(self) -> None:
         self.board.set_flipped(not self.board.flipped)
+        self._save_settings_from_controls()
 
     # ------------------------------------------------------------------
     # Engine lifecycle
@@ -254,6 +297,8 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event) -> None:
         if self._engine_busy():
             self.search_thread.wait(5000)
+
+        self._save_settings_from_controls()
 
         if self.engine is not None:
             self.engine.close()
@@ -325,6 +370,7 @@ class MainWindow(QMainWindow):
         message = RESULT_LABELS.get(state, state)
         self.status_label.setText(message)
         self._announce_game_over(message)
+        self._save_completed_game()
 
     def _result_for_state(self, state: str) -> str:
         if state == "checkmate":
@@ -545,6 +591,7 @@ class MainWindow(QMainWindow):
         self.status_label.setText(message)
         self.clock_timer.stop()
         self._announce_game_over(message)
+        self._save_completed_game()
 
     def _update_clock_labels(self) -> None:
         if self.clock is None:
@@ -605,6 +652,7 @@ class MainWindow(QMainWindow):
 
         self.status_label.setText(message)
         self._announce_game_over(message)
+        self._save_completed_game()
 
     def _resign_game(self) -> None:
         side = "White" if self.model.side_to_move == "w" else "Black"
@@ -664,28 +712,127 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Import failed", str(error))
             return
 
+        self._replay_pgn_text(pgn_text, f"Imported {Path(path).name}")
+
+    def _load_settings_into_controls(self) -> None:
+        settings = self.settings_store.load()
+
+        for index in range(self.time_control_box.count()):
+            if self.time_control_box.itemText(index) == settings.time_control_label:
+                self.time_control_box.setCurrentIndex(index)
+                break
+
+        for index in range(self.movetime_box.count()):
+            if self.movetime_box.itemData(index) == settings.engine_movetime_ms:
+                self.movetime_box.setCurrentIndex(index)
+                break
+
+        self.board.set_flipped(settings.board_flipped)
+
+    def _save_settings_from_controls(self) -> None:
+        try:
+            movetime = int(self.movetime_box.currentData() or 1000)
+        except TypeError:
+            movetime = 1000
+
+        self.settings_store.save(
+            GuiSettings(
+                time_control_label=self.time_control_box.currentText() or "Unlimited",
+                engine_movetime_ms=movetime,
+                board_flipped=self.board.flipped,
+                theme="classic",
+            )
+        )
+
+    def _save_completed_game(self) -> None:
+        if self._game_saved or not self.move_records or self.result == "*":
+            return
+
+        control = self.time_control_box.currentText() or "Unlimited"
+        pgn = export_pgn(self.move_records, result=self.result)
+        game_id = self.game_store.save_game(
+            NewGameRecord(
+                white="Human",
+                black="Caissa",
+                result=self.result,
+                moves=" ".join(self.move_history),
+                pgn=pgn,
+                time_control=control,
+            )
+        )
+
+        self._game_saved = True
+        self._refresh_recent_games()
+        self.square_label.setText(f"Game saved #{game_id}")
+
+    def _refresh_recent_games(self) -> None:
+        self.recent_games_box.clear()
+        self.recent_games_box.addItem("Recent games", None)
+
+        for game in self.game_store.recent_games(limit=10):
+            label = f"#{game.id}  {game.result}  {game.time_control}"
+            self.recent_games_box.addItem(label, game.id)
+
+    def _load_selected_recent_game(self) -> None:
+        game_id = self.recent_games_box.currentData()
+
+        if game_id is None:
+            self.square_label.setText("Choose a recent game first")
+            return
+
+        game = self.game_store.get_game(int(game_id))
+
+        if game is None:
+            self.square_label.setText("Saved game not found")
+            self._refresh_recent_games()
+            return
+
+        self._replay_pgn_text(game.pgn, f"Loaded game #{game.id}", mark_saved=True)
+
+    def _replay_pgn_text(
+        self,
+        pgn_text: str,
+        source_label: str,
+        mark_saved: bool = False,
+    ) -> None:
         tokens = parse_pgn_moves(pgn_text)
 
         if not tokens:
-            QMessageBox.information(self, "Import PGN", "No moves found in file.")
+            QMessageBox.information(self, "PGN", "No moves found.")
             return
 
         self._new_game()
+        self._game_saved = True
+
+        failed_token: str | None = None
 
         for token in tokens:
             uci = self._san_to_uci(token)
             if uci is None:
-                QMessageBox.warning(
-                    self,
-                    "Import stopped",
-                    f"Could not play move: {token}",
-                )
+                failed_token = token
                 break
+
             self._play_move(uci, by_engine=True)
+
             if self.game_over:
                 break
 
-        self.square_label.setText(f"Imported {len(self.move_records)} moves")
+        if self.clock_timer.isActive():
+            self.clock_timer.stop()
+
+        if self.clock is not None:
+            self.clock.pause(time.monotonic())
+            self._update_clock_labels()
+
+        self._game_saved = mark_saved or self._game_saved
+        self.square_label.setText(f"{source_label}: {len(self.move_records)} moves")
+
+        if failed_token is not None:
+            QMessageBox.warning(
+                self,
+                "Replay stopped",
+                f"Could not play move: {failed_token}",
+            )
 
     def _export_pgn(self) -> None:
         if not self.move_records:
@@ -765,11 +912,33 @@ class MainWindow(QMainWindow):
                 font-size: 14px;
                 padding: 6px;
             }
+            QScrollArea#sideScroll {
+                background: transparent;
+                border: none;
+            }
+            QWidget#sidePanel {
+                background: #15181E;
+            }
+            QScrollBar:vertical {
+                background: #20242B;
+                width: 10px;
+                border-radius: 5px;
+            }
+            QScrollBar::handle:vertical {
+                background: #596273;
+                min-height: 40px;
+                border-radius: 5px;
+            }
+            QScrollBar::add-line:vertical,
+            QScrollBar::sub-line:vertical {
+                height: 0px;
+            }
             QComboBox {
                 background: #20242B;
                 border: 1px solid #303743;
                 border-radius: 7px;
                 color: #F4F4F1;
+                min-height: 22px;
                 padding: 8px 10px;
             }
             QPushButton {
@@ -778,7 +947,8 @@ class MainWindow(QMainWindow):
                 border-radius: 7px;
                 color: white;
                 font-weight: 700;
-                padding: 11px 16px;
+                min-height: 22px;
+                padding: 9px 16px;
                 text-align: left;
             }
             QPushButton:hover {
