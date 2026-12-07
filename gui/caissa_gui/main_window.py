@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import time
+from pathlib import Path
 
 from PySide6.QtCore import QTimer
 from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import (
     QComboBox,
+    QFileDialog,
     QHBoxLayout,
     QLabel,
+    QListWidget,
     QMainWindow,
     QMessageBox,
     QPushButton,
@@ -24,6 +27,14 @@ from caissa_gui.engine_locator import find_engine_jar
 from caissa_gui.engine_worker import EngineSearchThread
 from caissa_gui.game_clock import GameClock, format_clock
 from caissa_gui.move_selection import choose_legal_move
+from caissa_gui.notation import (
+    MoveRecord,
+    captured_piece_for_move,
+    export_pgn,
+    format_move_list,
+    material_summary,
+    move_to_simple_san,
+)
 from caissa_gui.time_control import TIME_CONTROLS, TimeControl
 
 
@@ -62,8 +73,19 @@ class MainWindow(QMainWindow):
         self.black_clock_label = QLabel("Black  --:--")
         self.black_clock_label.setObjectName("clock")
 
+        self.move_list = QListWidget()
+        self.move_list.setObjectName("moveList")
+        self.white_captures = QLabel("White captured: -")
+        self.white_captures.setObjectName("muted")
+        self.black_captures = QLabel("Black captured: -")
+        self.black_captures.setObjectName("muted")
+        self.material_label = QLabel("Material: equal")
+        self.material_label.setObjectName("muted")
+
         self.engine: UciEngine | None = None
         self.move_history: list[str] = []
+        self.move_records: list[MoveRecord] = []
+        self.captured_pieces: list[str] = []
         self.selected_square: str | None = None
         self.legal_moves: list[str] = []
         self.search_thread: EngineSearchThread | None = None
@@ -72,10 +94,11 @@ class MainWindow(QMainWindow):
         self.clock_timer.setInterval(100)
         self.clock_timer.timeout.connect(self._tick_clock)
         self.game_over = False
+        self.result = "*"
 
         self.setWindowTitle("Caissa")
-        self.resize(1040, 780)
-        self.setMinimumSize(720, 560)
+        self.resize(1120, 800)
+        self.setMinimumSize(760, 580)
 
         self._build_ui()
         self._build_actions()
@@ -98,10 +121,10 @@ class MainWindow(QMainWindow):
         root.addWidget(self.board, 1)
 
         panel = QWidget()
-        panel.setFixedWidth(260)
+        panel.setFixedWidth(310)
         panel_layout = QVBoxLayout(panel)
         panel_layout.setContentsMargins(8, 8, 8, 8)
-        panel_layout.setSpacing(12)
+        panel_layout.setSpacing(10)
 
         title = QLabel("CAISSA")
         title.setObjectName("title")
@@ -118,13 +141,16 @@ class MainWindow(QMainWindow):
         engine_move = QPushButton("Let Caissa move")
         engine_move.clicked.connect(self._start_engine_move)
 
+        export_pgn_button = QPushButton("Export PGN")
+        export_pgn_button.clicked.connect(self._export_pgn)
+
         panel_layout.addWidget(title)
         panel_layout.addWidget(subtitle)
-        panel_layout.addSpacing(18)
+        panel_layout.addSpacing(12)
         panel_layout.addWidget(self.status_label)
         panel_layout.addWidget(self.square_label)
         panel_layout.addWidget(self.engine_label)
-        panel_layout.addSpacing(12)
+        panel_layout.addSpacing(10)
         panel_layout.addWidget(self.white_clock_label)
         panel_layout.addWidget(self.black_clock_label)
         panel_layout.addWidget(self.time_control_box)
@@ -132,11 +158,20 @@ class MainWindow(QMainWindow):
         panel_layout.addWidget(new_game)
         panel_layout.addWidget(flip_board)
         panel_layout.addWidget(engine_move)
-        panel_layout.addStretch()
+        panel_layout.addWidget(export_pgn_button)
+
+        move_title = QLabel("Moves")
+        move_title.setObjectName("sectionTitle")
+        panel_layout.addWidget(move_title)
+        panel_layout.addWidget(self.move_list, 1)
+
+        panel_layout.addWidget(self.white_captures)
+        panel_layout.addWidget(self.black_captures)
+        panel_layout.addWidget(self.material_label)
 
         note = QLabel(
             "Click a piece of the side to move, then its destination. "
-            "Caissa answers automatically. Promotion defaults to queen."
+            "Promotion defaults to queen."
         )
         note.setObjectName("muted")
         note.setWordWrap(True)
@@ -160,6 +195,11 @@ class MainWindow(QMainWindow):
         engine_action.setShortcut("Space")
         engine_action.triggered.connect(self._start_engine_move)
         self.addAction(engine_action)
+
+        export_action = QAction("Export PGN", self)
+        export_action.setShortcut("Ctrl+S")
+        export_action.triggered.connect(self._export_pgn)
+        self.addAction(export_action)
 
         quit_action = QAction("Quit", self)
         quit_action.setShortcut(QKeySequence.Quit)
@@ -215,12 +255,16 @@ class MainWindow(QMainWindow):
         self.engine.new_game()
         self._create_clock()
         self.move_history = []
+        self.move_records = []
+        self.captured_pieces = []
         self.selected_square = None
         self.game_over = False
+        self.result = "*"
 
         self.model.set_fen(BoardModel.START_FEN)
         self.board.set_selected_square(None)
         self.board.refresh()
+        self._refresh_side_panel()
 
         self._sync_position()
         self._start_clock_if_needed()
@@ -228,12 +272,6 @@ class MainWindow(QMainWindow):
         self.square_label.setText("Select a white piece")
 
     def _sync_position(self) -> None:
-        """Push the move list to the engine and refresh legal moves and status.
-
-        This is the only place the UI thread queries the engine, and it is
-        never called while a search thread is running.
-        """
-
         if self.engine is None:
             return
 
@@ -257,68 +295,22 @@ class MainWindow(QMainWindow):
         if self.clock is not None:
             self.clock.pause(time.monotonic())
             self._update_clock_labels()
+
+        self.result = self._result_for_state(state)
         self.status_label.setText(RESULT_LABELS.get(state, state))
 
-    def _create_clock(self) -> None:
-        control: TimeControl = self.time_control_box.currentData()
-
-        if self.clock_timer.isActive():
-            self.clock_timer.stop()
-
-        if control.unlimited:
-            self.clock = None
-            self._update_clock_labels()
-            return
-
-        assert control.initial_ms is not None
-        self.clock = GameClock(control.initial_ms, control.increment_ms)
-        self._update_clock_labels()
-
-    def _start_clock_if_needed(self) -> None:
-        if self.clock is None or self.clock.running or self.game_over:
-            return
-
-        self.clock.start(self.model.side_to_move, time.monotonic())
-        self.clock_timer.start()
-
-    def _tick_clock(self) -> None:
-        if self.clock is None:
-            return
-
-        snapshot = self.clock.update(time.monotonic())
-        self._update_clock_labels()
-
-        if snapshot.flagged_side is None:
-            return
-
-        self.game_over = True
-        self.legal_moves = []
-        flagged = "White" if snapshot.flagged_side == "w" else "Black"
-        winner = "Black" if snapshot.flagged_side == "w" else "White"
-        self.status_label.setText(f"{flagged} flagged. {winner} wins.")
-        self.clock_timer.stop()
-
-    def _update_clock_labels(self) -> None:
-        if self.clock is None:
-            self.white_clock_label.setText("White  --:--")
-            self.black_clock_label.setText("Black  --:--")
-            return
-
-        snapshot = self.clock.snapshot(time.monotonic())
-        white = format_clock(snapshot.white_ms)
-        black = format_clock(snapshot.black_ms)
-        white_marker = "● " if snapshot.active_side == "w" else "  "
-        black_marker = "● " if snapshot.active_side == "b" else "  "
-        self.white_clock_label.setText(f"{white_marker}White  {white}")
-        self.black_clock_label.setText(f"{black_marker}Black  {black}")
+    def _result_for_state(self, state: str) -> str:
+        if state == "checkmate":
+            return "0-1" if self.model.side_to_move == "w" else "1-0"
+        if state in {"stalemate", "draw_repetition", "draw_50move", "draw_material"}:
+            return "1/2-1/2"
+        return "*"
 
     def _is_own_piece(self, piece: str | None) -> bool:
         if piece is None:
             return False
-
         if self.model.side_to_move == "w":
             return piece.isupper()
-
         return piece.islower()
 
     def _square_clicked(self, square: str) -> None:
@@ -362,6 +354,11 @@ class MainWindow(QMainWindow):
             self._start_engine_move()
 
     def _play_move(self, move: str, by_engine: bool) -> None:
+        side = self.model.side_to_move
+        move_number = self.model.fullmove_number
+        captured = captured_piece_for_move(self.model, move)
+        notation = move_to_simple_san(self.model, move)
+
         try:
             self.model.apply_uci_move(move)
         except ValueError as error:
@@ -372,14 +369,48 @@ class MainWindow(QMainWindow):
             self.clock.switch_after_move(time.monotonic())
 
         self.move_history.append(move)
+
+        if captured is not None:
+            self.captured_pieces.append(captured)
+
         self.selected_square = None
         self.board.set_selected_square(None)
         self.board.refresh()
 
+        self._sync_position()
+
+        # Add check/mate suffix after asking the engine for the resulting state.
+        if self.status_label.text().endswith("(in check)"):
+            notation = move_to_simple_san(BoardModel.START_FEN and self._board_before_suffix_fallback(move), move)
+
+        if self.game_over and self.status_label.text() == "Checkmate":
+            notation = notation + "#"
+        elif "in check" in self.status_label.text():
+            notation = notation + "+"
+
+        self.move_records.append(
+            MoveRecord(
+                number=move_number,
+                side=side,
+                move=move,
+                notation=notation,
+                captured_piece=captured,
+                gives_check=notation.endswith("+"),
+                gives_mate=notation.endswith("#"),
+            )
+        )
+
         who = "Caissa" if by_engine else "You"
         self.square_label.setText(f"{who} played {move}")
+        self._refresh_side_panel()
 
-        self._sync_position()
+    def _board_before_suffix_fallback(self, _move: str) -> BoardModel:
+        # Kept separate so the suffix branch never crashes. Full SAN
+        # disambiguation will replace this later.
+        replay = BoardModel()
+        for played in self.move_history[:-1]:
+            replay.apply_uci_move(played)
+        return replay
 
     def _start_engine_move(self) -> None:
         if self.engine is None or self.game_over or self._engine_busy():
@@ -407,13 +438,12 @@ class MainWindow(QMainWindow):
                 movetime_ms=movetime,
                 parent=self,
             )
+
         self.search_thread.best_move.connect(self._engine_move_ready)
         self.search_thread.failed.connect(self._engine_move_failed)
         self.search_thread.start()
 
     def _engine_move_ready(self, move: str) -> None:
-        # The worker emits after search() returned, so the engine is idle,
-        # but wait for the QThread to fully finish before touching it.
         if self.search_thread is not None:
             self.search_thread.wait(2000)
             self.search_thread = None
@@ -431,6 +461,112 @@ class MainWindow(QMainWindow):
 
         QMessageBox.warning(self, "Search failed", message)
         self.status_label.setText("Search failed")
+
+    # ------------------------------------------------------------------
+    # Clock
+    # ------------------------------------------------------------------
+
+    def _create_clock(self) -> None:
+        control: TimeControl = self.time_control_box.currentData()
+
+        if self.clock_timer.isActive():
+            self.clock_timer.stop()
+
+        if control.unlimited:
+            self.clock = None
+            self._update_clock_labels()
+            return
+
+        assert control.initial_ms is not None
+        self.clock = GameClock(control.initial_ms, control.increment_ms)
+        self._update_clock_labels()
+
+    def _start_clock_if_needed(self) -> None:
+        if self.clock is None or self.clock.running or self.game_over:
+            return
+
+        self.clock.start(self.model.side_to_move, time.monotonic())
+        self.clock_timer.start()
+
+    def _tick_clock(self) -> None:
+        if self.clock is None:
+            return
+
+        snapshot = self.clock.update(time.monotonic())
+        self._update_clock_labels()
+
+        if snapshot.flagged_side is None:
+            return
+
+        self.game_over = True
+        self.legal_moves = []
+        flagged = "White" if snapshot.flagged_side == "w" else "Black"
+        winner = "Black" if snapshot.flagged_side == "w" else "White"
+        self.result = "0-1" if snapshot.flagged_side == "w" else "1-0"
+        self.status_label.setText(f"{flagged} flagged. {winner} wins.")
+        self.clock_timer.stop()
+
+    def _update_clock_labels(self) -> None:
+        if self.clock is None:
+            self.white_clock_label.setText("White  --:--")
+            self.black_clock_label.setText("Black  --:--")
+            return
+
+        snapshot = self.clock.snapshot(time.monotonic())
+        white = format_clock(snapshot.white_ms)
+        black = format_clock(snapshot.black_ms)
+        white_marker = "● " if snapshot.active_side == "w" else "  "
+        black_marker = "● " if snapshot.active_side == "b" else "  "
+        self.white_clock_label.setText(f"{white_marker}White  {white}")
+        self.black_clock_label.setText(f"{black_marker}Black  {black}")
+
+    # ------------------------------------------------------------------
+    # Side panel and PGN
+    # ------------------------------------------------------------------
+
+    def _refresh_side_panel(self) -> None:
+        self.move_list.clear()
+        for row in format_move_list(self.move_records):
+            self.move_list.addItem(row)
+        if self.move_list.count() > 0:
+            self.move_list.scrollToBottom()
+
+        by_white, by_black, diff = material_summary(self.captured_pieces)
+        self.white_captures.setText(f"White captured: {by_white or '-'}")
+        self.black_captures.setText(f"Black captured: {by_black or '-'}")
+
+        if diff == 0:
+            self.material_label.setText("Material: equal")
+        elif diff > 0:
+            self.material_label.setText(f"Material: White +{diff}")
+        else:
+            self.material_label.setText(f"Material: Black +{-diff}")
+
+    def _export_pgn(self) -> None:
+        if not self.move_records:
+            QMessageBox.information(self, "Export PGN", "No moves to export yet.")
+            return
+
+        default_path = str(Path.home() / "Documents" / "caissa-game.pgn")
+        path, _filter = QFileDialog.getSaveFileName(
+            self,
+            "Export PGN",
+            default_path,
+            "PGN files (*.pgn);;All files (*)",
+        )
+
+        if not path:
+            return
+
+        pgn = export_pgn(self.move_records, result=self.result)
+
+        try:
+            Path(path).write_text(pgn, encoding="utf-8")
+        except OSError as error:
+            QMessageBox.warning(self, "Export failed", str(error))
+            return
+
+        self.square_label.setText(f"PGN saved: {path}")
 
     # ------------------------------------------------------------------
     # Styling
@@ -455,8 +591,14 @@ class MainWindow(QMainWindow):
                 color: #96A0AE;
                 font-size: 15px;
             }
+            QLabel#sectionTitle {
+                color: #F4F4F1;
+                font-size: 15px;
+                font-weight: 800;
+                margin-top: 8px;
+            }
             QLabel#muted {
-                color: #77808D;
+                color: #A1AAB6;
                 font-size: 12px;
             }
             QLabel#clock {
@@ -468,6 +610,15 @@ class MainWindow(QMainWindow):
                 font-size: 22px;
                 font-weight: 800;
                 padding: 10px 12px;
+            }
+            QListWidget#moveList {
+                background: #20242B;
+                border: 1px solid #303743;
+                border-radius: 9px;
+                color: #F4F4F1;
+                font-family: "Consolas";
+                font-size: 14px;
+                padding: 6px;
             }
             QComboBox {
                 background: #20242B;
