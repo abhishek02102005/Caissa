@@ -85,3 +85,19 @@ def test_limited_strength_still_returns_move(engine: UciEngine) -> None:
 def test_missing_jar_raises() -> None:
     with pytest.raises(EngineError):
         UciEngine("does-not-exist.jar")
+
+
+def test_search_accepts_clock_limits(engine: UciEngine) -> None:
+    engine.new_game()
+    engine.set_position()
+    best, info = engine.search(
+        white_time_ms=10_000,
+        black_time_ms=10_000,
+        white_increment_ms=1_000,
+        black_increment_ms=1_000,
+        moves_to_go=20,
+    )
+
+    assert len(best) in (4, 5)
+    assert info is not None
+    assert info.depth >= 1

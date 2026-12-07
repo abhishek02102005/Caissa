@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import time
+
 from PySide6.QtCore import QTimer
 from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import (
@@ -20,7 +22,9 @@ from caissa_gui.board_widget import BoardWidget
 from caissa_gui.engine import EngineError, UciEngine
 from caissa_gui.engine_locator import find_engine_jar
 from caissa_gui.engine_worker import EngineSearchThread
+from caissa_gui.game_clock import GameClock, format_clock
 from caissa_gui.move_selection import choose_legal_move
+from caissa_gui.time_control import TIME_CONTROLS, TimeControl
 
 
 RESULT_LABELS = {
@@ -44,16 +48,29 @@ class MainWindow(QMainWindow):
         self.engine_label = QLabel("Engine: connecting")
         self.engine_label.setObjectName("muted")
 
+        self.time_control_box = QComboBox()
+        for control in TIME_CONTROLS:
+            self.time_control_box.addItem(control.label, control)
+
         self.movetime_box = QComboBox()
-        self.movetime_box.addItem("Fast: 500 ms", 500)
-        self.movetime_box.addItem("Normal: 1000 ms", 1000)
-        self.movetime_box.addItem("Strong: 2000 ms", 2000)
+        self.movetime_box.addItem("Engine move: 500 ms", 500)
+        self.movetime_box.addItem("Engine move: 1000 ms", 1000)
+        self.movetime_box.addItem("Engine move: 2000 ms", 2000)
+
+        self.white_clock_label = QLabel("White  --:--")
+        self.white_clock_label.setObjectName("clock")
+        self.black_clock_label = QLabel("Black  --:--")
+        self.black_clock_label.setObjectName("clock")
 
         self.engine: UciEngine | None = None
         self.move_history: list[str] = []
         self.selected_square: str | None = None
         self.legal_moves: list[str] = []
         self.search_thread: EngineSearchThread | None = None
+        self.clock: GameClock | None = None
+        self.clock_timer = QTimer(self)
+        self.clock_timer.setInterval(100)
+        self.clock_timer.timeout.connect(self._tick_clock)
         self.game_over = False
 
         self.setWindowTitle("Caissa")
@@ -108,6 +125,9 @@ class MainWindow(QMainWindow):
         panel_layout.addWidget(self.square_label)
         panel_layout.addWidget(self.engine_label)
         panel_layout.addSpacing(12)
+        panel_layout.addWidget(self.white_clock_label)
+        panel_layout.addWidget(self.black_clock_label)
+        panel_layout.addWidget(self.time_control_box)
         panel_layout.addWidget(self.movetime_box)
         panel_layout.addWidget(new_game)
         panel_layout.addWidget(flip_board)
@@ -193,6 +213,7 @@ class MainWindow(QMainWindow):
             return
 
         self.engine.new_game()
+        self._create_clock()
         self.move_history = []
         self.selected_square = None
         self.game_over = False
@@ -202,6 +223,8 @@ class MainWindow(QMainWindow):
         self.board.refresh()
 
         self._sync_position()
+        self._start_clock_if_needed()
+        self._update_clock_labels()
         self.square_label.setText("Select a white piece")
 
     def _sync_position(self) -> None:
@@ -223,11 +246,71 @@ class MainWindow(QMainWindow):
             side = "White" if self.model.side_to_move == "w" else "Black"
             check = " (in check)" if in_check else ""
             self.status_label.setText(f"{side} to move{check}")
+            self._start_clock_if_needed()
+            self._update_clock_labels()
             return
 
         self.game_over = True
         self.legal_moves = []
+        if self.clock_timer.isActive():
+            self.clock_timer.stop()
+        if self.clock is not None:
+            self.clock.pause(time.monotonic())
+            self._update_clock_labels()
         self.status_label.setText(RESULT_LABELS.get(state, state))
+
+    def _create_clock(self) -> None:
+        control: TimeControl = self.time_control_box.currentData()
+
+        if self.clock_timer.isActive():
+            self.clock_timer.stop()
+
+        if control.unlimited:
+            self.clock = None
+            self._update_clock_labels()
+            return
+
+        assert control.initial_ms is not None
+        self.clock = GameClock(control.initial_ms, control.increment_ms)
+        self._update_clock_labels()
+
+    def _start_clock_if_needed(self) -> None:
+        if self.clock is None or self.clock.running or self.game_over:
+            return
+
+        self.clock.start(self.model.side_to_move, time.monotonic())
+        self.clock_timer.start()
+
+    def _tick_clock(self) -> None:
+        if self.clock is None:
+            return
+
+        snapshot = self.clock.update(time.monotonic())
+        self._update_clock_labels()
+
+        if snapshot.flagged_side is None:
+            return
+
+        self.game_over = True
+        self.legal_moves = []
+        flagged = "White" if snapshot.flagged_side == "w" else "Black"
+        winner = "Black" if snapshot.flagged_side == "w" else "White"
+        self.status_label.setText(f"{flagged} flagged. {winner} wins.")
+        self.clock_timer.stop()
+
+    def _update_clock_labels(self) -> None:
+        if self.clock is None:
+            self.white_clock_label.setText("White  --:--")
+            self.black_clock_label.setText("Black  --:--")
+            return
+
+        snapshot = self.clock.snapshot(time.monotonic())
+        white = format_clock(snapshot.white_ms)
+        black = format_clock(snapshot.black_ms)
+        white_marker = "● " if snapshot.active_side == "w" else "  "
+        black_marker = "● " if snapshot.active_side == "b" else "  "
+        self.white_clock_label.setText(f"{white_marker}White  {white}")
+        self.black_clock_label.setText(f"{black_marker}Black  {black}")
 
     def _is_own_piece(self, piece: str | None) -> bool:
         if piece is None:
@@ -285,6 +368,9 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Move failed", str(error))
             return
 
+        if self.clock is not None and self.clock.running:
+            self.clock.switch_after_move(time.monotonic())
+
         self.move_history.append(move)
         self.selected_square = None
         self.board.set_selected_square(None)
@@ -301,13 +387,26 @@ class MainWindow(QMainWindow):
 
         self.status_label.setText("Caissa is thinking...")
 
+        control: TimeControl = self.time_control_box.currentData()
         movetime = int(self.movetime_box.currentData())
-        self.search_thread = EngineSearchThread(
-            self.engine,
-            self.move_history,
-            movetime,
-            self,
-        )
+
+        if self.clock is not None and not control.unlimited:
+            snapshot = self.clock.snapshot(time.monotonic())
+            self.search_thread = EngineSearchThread(
+                self.engine,
+                self.move_history,
+                white_time_ms=snapshot.white_ms,
+                black_time_ms=snapshot.black_ms,
+                increment_ms=control.increment_ms,
+                parent=self,
+            )
+        else:
+            self.search_thread = EngineSearchThread(
+                self.engine,
+                self.move_history,
+                movetime_ms=movetime,
+                parent=self,
+            )
         self.search_thread.best_move.connect(self._engine_move_ready)
         self.search_thread.failed.connect(self._engine_move_failed)
         self.search_thread.start()
@@ -359,6 +458,16 @@ class MainWindow(QMainWindow):
             QLabel#muted {
                 color: #77808D;
                 font-size: 12px;
+            }
+            QLabel#clock {
+                background: #20242B;
+                border: 1px solid #303743;
+                border-radius: 9px;
+                color: #F4F4F1;
+                font-family: "Consolas";
+                font-size: 22px;
+                font-weight: 800;
+                padding: 10px 12px;
             }
             QComboBox {
                 background: #20242B;

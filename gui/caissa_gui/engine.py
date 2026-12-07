@@ -137,12 +137,36 @@ class UciEngine:
         self,
         movetime_ms: int | None = None,
         depth: int | None = None,
+        white_time_ms: int | None = None,
+        black_time_ms: int | None = None,
+        white_increment_ms: int = 0,
+        black_increment_ms: int = 0,
+        moves_to_go: int | None = None,
         on_info=None,
     ) -> tuple[str, SearchInfo | None]:
         """Run a blocking search and return (best_move, last_info)."""
 
         if movetime_ms is not None:
             go = f"go movetime {movetime_ms}"
+        elif white_time_ms is not None and black_time_ms is not None:
+            parts = [
+                "go",
+                "wtime",
+                str(max(1, white_time_ms)),
+                "btime",
+                str(max(1, black_time_ms)),
+            ]
+
+            if white_increment_ms > 0:
+                parts.extend(["winc", str(white_increment_ms)])
+
+            if black_increment_ms > 0:
+                parts.extend(["binc", str(black_increment_ms)])
+
+            if moves_to_go is not None and moves_to_go > 0:
+                parts.extend(["movestogo", str(moves_to_go)])
+
+            go = " ".join(parts)
         elif depth is not None:
             go = f"go depth {depth}"
         else:
