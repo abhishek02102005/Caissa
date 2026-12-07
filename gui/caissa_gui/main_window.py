@@ -115,7 +115,7 @@ class MainWindow(QMainWindow):
 
         self.setWindowTitle("Caissa")
         self.resize(1120, 800)
-        self.setMinimumSize(760, 580)
+        self.setMinimumSize(900, 560)
 
         self._build_ui()
         self._build_actions()
@@ -223,7 +223,21 @@ class MainWindow(QMainWindow):
 
         # The controls exceed the height of smaller displays, so the
         # complete side panel must scroll instead of compressing its widgets.
-        panel.setMinimumHeight(panel_layout.sizeHint().height())
+        # Qt shrinks children when the panel is taller than the screen, so
+        # every control gets an explicit minimum height and the panel keeps a
+        # tall minimum that forces the scroll area to scroll instead.
+        for button in panel.findChildren(QPushButton):
+            button.setMinimumHeight(38)
+
+        for combo in panel.findChildren(QComboBox):
+            combo.setMinimumHeight(34)
+
+        for label in (self.white_clock_label, self.black_clock_label):
+            label.setMinimumHeight(52)
+
+        self.move_list.setMinimumHeight(200)
+        panel.adjustSize()
+        panel.setMinimumHeight(max(980, panel_layout.sizeHint().height()))
 
         panel_scroll = QScrollArea()
         panel_scroll.setObjectName("sideScroll")
