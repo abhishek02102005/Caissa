@@ -26,7 +26,8 @@ from caissa_gui.engine import EngineError, UciEngine
 from caissa_gui.engine_locator import find_engine_jar
 from caissa_gui.engine_worker import EngineSearchThread
 from caissa_gui.game_clock import GameClock, format_clock
-from caissa_gui.move_selection import choose_legal_move
+from caissa_gui.move_selection import choose_legal_move, matching_legal_moves, needs_promotion_choice
+from caissa_gui.promotion_dialog import choose_promotion_piece
 from caissa_gui.notation import (
     MoveRecord,
     captured_piece_for_move,
@@ -94,6 +95,7 @@ class MainWindow(QMainWindow):
         self.clock_timer.setInterval(100)
         self.clock_timer.timeout.connect(self._tick_clock)
         self.game_over = False
+        self.game_over_announced = False
         self.result = "*"
 
         self.setWindowTitle("Caissa")
@@ -144,6 +146,12 @@ class MainWindow(QMainWindow):
         export_pgn_button = QPushButton("Export PGN")
         export_pgn_button.clicked.connect(self._export_pgn)
 
+        resign_button = QPushButton("Resign")
+        resign_button.clicked.connect(self._resign_game)
+
+        draw_button = QPushButton("Agree draw")
+        draw_button.clicked.connect(self._agree_draw)
+
         panel_layout.addWidget(title)
         panel_layout.addWidget(subtitle)
         panel_layout.addSpacing(12)
@@ -159,6 +167,8 @@ class MainWindow(QMainWindow):
         panel_layout.addWidget(flip_board)
         panel_layout.addWidget(engine_move)
         panel_layout.addWidget(export_pgn_button)
+        panel_layout.addWidget(resign_button)
+        panel_layout.addWidget(draw_button)
 
         move_title = QLabel("Moves")
         move_title.setObjectName("sectionTitle")
@@ -200,6 +210,16 @@ class MainWindow(QMainWindow):
         export_action.setShortcut("Ctrl+S")
         export_action.triggered.connect(self._export_pgn)
         self.addAction(export_action)
+
+        resign_action = QAction("Resign", self)
+        resign_action.setShortcut("Ctrl+R")
+        resign_action.triggered.connect(self._resign_game)
+        self.addAction(resign_action)
+
+        draw_action = QAction("Agree draw", self)
+        draw_action.setShortcut("Ctrl+D")
+        draw_action.triggered.connect(self._agree_draw)
+        self.addAction(draw_action)
 
         quit_action = QAction("Quit", self)
         quit_action.setShortcut(QKeySequence.Quit)
@@ -259,6 +279,7 @@ class MainWindow(QMainWindow):
         self.captured_pieces = []
         self.selected_square = None
         self.game_over = False
+        self.game_over_announced = False
         self.result = "*"
 
         self.model.set_fen(BoardModel.START_FEN)
@@ -297,7 +318,9 @@ class MainWindow(QMainWindow):
             self._update_clock_labels()
 
         self.result = self._result_for_state(state)
-        self.status_label.setText(RESULT_LABELS.get(state, state))
+        message = RESULT_LABELS.get(state, state)
+        self.status_label.setText(message)
+        self._announce_game_over(message)
 
     def _result_for_state(self, state: str) -> str:
         if state == "checkmate":
@@ -337,7 +360,24 @@ class MainWindow(QMainWindow):
             self.square_label.setText("Selection cleared")
             return
 
-        move = choose_legal_move(self.legal_moves, self.selected_square, square)
+        if needs_promotion_choice(self.legal_moves, self.selected_square, square):
+            promotion = choose_promotion_piece(self)
+            if promotion is None:
+                self.square_label.setText("Promotion cancelled")
+                return
+            move = choose_legal_move(
+                self.legal_moves,
+                self.selected_square,
+                square,
+                promotion=promotion,
+            )
+        else:
+            matches = matching_legal_moves(self.legal_moves, self.selected_square, square)
+            move = matches[0] if len(matches) == 1 else choose_legal_move(
+                self.legal_moves,
+                self.selected_square,
+                square,
+            )
 
         if move is None:
             if self._is_own_piece(piece):
@@ -503,8 +543,10 @@ class MainWindow(QMainWindow):
         flagged = "White" if snapshot.flagged_side == "w" else "Black"
         winner = "Black" if snapshot.flagged_side == "w" else "White"
         self.result = "0-1" if snapshot.flagged_side == "w" else "1-0"
-        self.status_label.setText(f"{flagged} flagged. {winner} wins.")
+        message = f"{flagged} flagged. {winner} wins."
+        self.status_label.setText(message)
         self.clock_timer.stop()
+        self._announce_game_over(message)
 
     def _update_clock_labels(self) -> None:
         if self.clock is None:
@@ -541,6 +583,47 @@ class MainWindow(QMainWindow):
             self.material_label.setText(f"Material: White +{diff}")
         else:
             self.material_label.setText(f"Material: Black +{-diff}")
+
+    def _finish_manual_result(self, message: str, result: str) -> None:
+        if self.game_over:
+            return
+
+        if self._engine_busy():
+            self.square_label.setText("Wait for Caissa to finish thinking")
+            return
+
+        self.game_over = True
+        self.legal_moves = []
+        self.result = result
+        self.selected_square = None
+        self.board.set_selected_square(None)
+
+        if self.clock_timer.isActive():
+            self.clock_timer.stop()
+
+        if self.clock is not None:
+            self.clock.pause(time.monotonic())
+            self._update_clock_labels()
+
+        self.status_label.setText(message)
+        self._announce_game_over(message)
+
+    def _resign_game(self) -> None:
+        side = "White" if self.model.side_to_move == "w" else "Black"
+        winner = "Black" if self.model.side_to_move == "w" else "White"
+        result = "0-1" if self.model.side_to_move == "w" else "1-0"
+
+        self._finish_manual_result(f"{side} resigned. {winner} wins.", result)
+
+    def _agree_draw(self) -> None:
+        self._finish_manual_result("Draw agreed.", "1/2-1/2")
+
+    def _announce_game_over(self, message: str) -> None:
+        if self.game_over_announced:
+            return
+
+        self.game_over_announced = True
+        QMessageBox.information(self, "Game over", message)
 
     def _export_pgn(self) -> None:
         if not self.move_records:
