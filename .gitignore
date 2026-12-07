@@ -23,3 +23,9 @@ Caissa-current.zip
 __pycache__/
 .pytest_cache/
 *.pyc
+
+# Local Caissa GUI data
+gui/data/*.db
+gui/data/*.db-shm
+gui/data/*.db-wal
+gui/data/settings.json
