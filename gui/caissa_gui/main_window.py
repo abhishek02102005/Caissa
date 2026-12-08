@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
 )
 
 from caissa_gui.board_model import BoardModel
+from caissa_gui.board_themes import BOARD_THEMES
 from caissa_gui.board_widget import BoardWidget
 from caissa_gui.engine import EngineError, UciEngine
 from caissa_gui.engine_locator import find_engine_jar
@@ -71,6 +72,10 @@ class MainWindow(QMainWindow):
         self.movetime_box.addItem("Engine move: 500 ms", 500)
         self.movetime_box.addItem("Engine move: 1000 ms", 1000)
         self.movetime_box.addItem("Engine move: 2000 ms", 2000)
+
+        self.theme_box = QComboBox()
+        for theme in BOARD_THEMES.values():
+            self.theme_box.addItem(theme.label, theme.key)
 
         self.white_clock_label = QLabel("White  --:--")
         self.white_clock_label.setObjectName("clock")
@@ -128,6 +133,9 @@ class MainWindow(QMainWindow):
         )
         self.movetime_box.currentIndexChanged.connect(
             lambda _index: self._save_settings_from_controls()
+        )
+        self.theme_box.currentIndexChanged.connect(
+            lambda _index: self._theme_changed()
         )
 
         self.board.square_clicked.connect(self._square_clicked)
@@ -194,6 +202,7 @@ class MainWindow(QMainWindow):
         panel_layout.addWidget(self.black_clock_label)
         panel_layout.addWidget(self.time_control_box)
         panel_layout.addWidget(self.movetime_box)
+        panel_layout.addWidget(self.theme_box)
         panel_layout.addWidget(new_game)
         panel_layout.addWidget(flip_board)
         panel_layout.addWidget(engine_move)
@@ -290,6 +299,11 @@ class MainWindow(QMainWindow):
         self.board.set_flipped(not self.board.flipped)
         self._save_settings_from_controls()
 
+    def _theme_changed(self) -> None:
+        theme_key = self.theme_box.currentData() or "classic"
+        self.board.set_theme(str(theme_key))
+        self._save_settings_from_controls()
+
     # ------------------------------------------------------------------
     # Engine lifecycle
     # ------------------------------------------------------------------
@@ -346,7 +360,8 @@ class MainWindow(QMainWindow):
         self.result = "*"
 
         self.model.set_fen(BoardModel.START_FEN)
-        self.board.set_selected_square(None)
+        self.board.clear_hints()
+        self.board.set_last_move(move)
         self.board.refresh()
         self._refresh_side_panel()
 
@@ -410,7 +425,7 @@ class MainWindow(QMainWindow):
             if not self._is_own_piece(piece):
                 side = "white" if self.model.side_to_move == "w" else "black"
                 self.square_label.setText(f"Select a {side} piece")
-                self.board.set_selected_square(None)
+                self.board.clear_hints()
                 return
 
             self.selected_square = square
@@ -420,7 +435,7 @@ class MainWindow(QMainWindow):
 
         if square == self.selected_square:
             self.selected_square = None
-            self.board.set_selected_square(None)
+            self.board.clear_hints()
             self.square_label.setText("Selection cleared")
             return
 
@@ -447,6 +462,7 @@ class MainWindow(QMainWindow):
             if self._is_own_piece(piece):
                 self.selected_square = square
                 self.board.set_selected_square(BoardModel.square_index(square))
+                self._show_legal_hints(square)
                 self.square_label.setText(f"Selected {square}")
             else:
                 self.square_label.setText("Illegal move")
@@ -456,6 +472,32 @@ class MainWindow(QMainWindow):
 
         if not self.game_over:
             self._start_engine_move()
+
+    def _show_legal_hints(self, source: str) -> None:
+        targets: set[int] = set()
+        captures: set[int] = set()
+
+        for move in self.legal_moves:
+            if not move.startswith(source):
+                continue
+
+            target = move[2:4]
+            target_index = BoardModel.square_index(target)
+            targets.add(target_index)
+
+            if self.model.piece_at(target) is not None:
+                captures.add(target_index)
+            else:
+                source_piece = self.model.piece_at(source)
+                if (
+                    source_piece is not None
+                    and source_piece.lower() == "p"
+                    and source[0] != target[0]
+                ):
+                    captures.add(target_index)
+
+        self.board.set_legal_targets(targets)
+        self.board.set_capture_targets(captures)
 
     def _play_move(self, move: str, by_engine: bool) -> None:
         side = self.model.side_to_move
@@ -479,7 +521,8 @@ class MainWindow(QMainWindow):
             self.captured_pieces.append(captured)
 
         self.selected_square = None
-        self.board.set_selected_square(None)
+        self.board.clear_hints()
+        self.board.set_last_move(move)
         self.board.refresh()
 
         self._sync_position()
@@ -655,7 +698,7 @@ class MainWindow(QMainWindow):
         self.legal_moves = []
         self.result = result
         self.selected_square = None
-        self.board.set_selected_square(None)
+        self.board.clear_hints()
 
         if self.clock_timer.isActive():
             self.clock_timer.stop()
@@ -741,7 +784,19 @@ class MainWindow(QMainWindow):
                 self.movetime_box.setCurrentIndex(index)
                 break
 
+        for index in range(self.theme_box.count()):
+            if self.theme_box.itemData(index) == settings.theme:
+                self.theme_box.setCurrentIndex(index)
+                break
+
+        for index in range(self.theme_box.count()):
+            if self.theme_box.itemData(index) == settings.theme:
+                self.theme_box.setCurrentIndex(index)
+                break
+
         self.board.set_flipped(settings.board_flipped)
+        self.board.set_theme(settings.theme)
+        self.board.set_theme(settings.theme)
 
     def _save_settings_from_controls(self) -> None:
         try:
@@ -754,7 +809,7 @@ class MainWindow(QMainWindow):
                 time_control_label=self.time_control_box.currentText() or "Unlimited",
                 engine_movetime_ms=movetime,
                 board_flipped=self.board.flipped,
-                theme="classic",
+                theme=str(self.theme_box.currentData() or "classic"),
             )
         )
 

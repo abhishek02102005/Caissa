@@ -193,6 +193,14 @@ class BoardModel:
         return (int(rank_char) - 1) * 8 + (ord(file_char) - ord("a"))
 
     @staticmethod
+    def square_index_to_file(square: int) -> int:
+        return square % 8
+
+    @staticmethod
+    def square_index_to_rank(square: int) -> int:
+        return square // 8
+
+    @staticmethod
     def square_name(index: int) -> str:
         if not 0 <= index < 64:
             raise ValueError(f"Square index out of range: {index}")
