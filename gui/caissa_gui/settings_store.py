@@ -17,10 +17,12 @@ class GuiSettings:
     engine_movetime_ms: int = 1000
     board_flipped: bool = False
     theme: str = "classic"
+    engine_elo: int | None = None
 
 
 VALID_ENGINE_MOVETIMES = {500, 1000, 2000}
 VALID_THEMES = {"classic", "blue", "wood"}
+VALID_ENGINE_ELOS = {600, 1000, 1400, 1800, 2200, None}
 
 
 class SettingsStore:
@@ -74,9 +76,14 @@ class SettingsStore:
         if theme not in VALID_THEMES:
             theme = "classic"
 
+        engine_elo = data.get("engine_elo")
+        if engine_elo not in VALID_ENGINE_ELOS:
+            engine_elo = None
+
         return GuiSettings(
             time_control_label=time_control_label,
             engine_movetime_ms=int(engine_movetime_ms),
             board_flipped=board_flipped,
             theme=str(theme),
+            engine_elo=engine_elo,
         )

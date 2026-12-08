@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
 from caissa_gui.board_model import BoardModel
 from caissa_gui.board_themes import BOARD_THEMES
 from caissa_gui.board_widget import BoardWidget
+from caissa_gui.difficulty import DIFFICULTIES, Difficulty
 from caissa_gui.engine import EngineError, UciEngine
 from caissa_gui.engine_locator import find_engine_jar
 from caissa_gui.engine_worker import EngineSearchThread
@@ -77,6 +78,10 @@ class MainWindow(QMainWindow):
         for theme in BOARD_THEMES.values():
             self.theme_box.addItem(theme.label, theme.key)
 
+        self.strength_box = QComboBox()
+        for difficulty in DIFFICULTIES:
+            self.strength_box.addItem(difficulty.label, difficulty)
+
         self.white_clock_label = QLabel("White  --:--")
         self.white_clock_label.setObjectName("clock")
         self.white_clock_label.setMinimumHeight(56)
@@ -113,7 +118,6 @@ class MainWindow(QMainWindow):
         self.game_over_announced = False
         self.result = "*"
         self._game_saved = False
-        self._game_saved = False
 
         self.settings_store = SettingsStore()
         self.game_store = GameStore()
@@ -136,6 +140,9 @@ class MainWindow(QMainWindow):
         )
         self.theme_box.currentIndexChanged.connect(
             lambda _index: self._theme_changed()
+        )
+        self.strength_box.currentIndexChanged.connect(
+            lambda _index: self._strength_changed()
         )
 
         self.board.square_clicked.connect(self._square_clicked)
@@ -202,6 +209,7 @@ class MainWindow(QMainWindow):
         panel_layout.addWidget(self.black_clock_label)
         panel_layout.addWidget(self.time_control_box)
         panel_layout.addWidget(self.movetime_box)
+        panel_layout.addWidget(self.strength_box)
         panel_layout.addWidget(self.theme_box)
         panel_layout.addWidget(new_game)
         panel_layout.addWidget(flip_board)
@@ -304,6 +312,26 @@ class MainWindow(QMainWindow):
         self.board.set_theme(str(theme_key))
         self._save_settings_from_controls()
 
+    def _strength_changed(self) -> None:
+        self._apply_strength()
+        self._save_settings_from_controls()
+
+    def _apply_strength(self) -> None:
+        if self.engine is None:
+            return
+
+        difficulty: Difficulty = self.strength_box.currentData()
+
+        if difficulty is None or not difficulty.limited:
+            self.engine.set_option("UCI_LimitStrength", "false")
+            self.engine_label.setText("Engine: full strength")
+            return
+
+        assert difficulty.elo is not None
+        self.engine.set_option("UCI_LimitStrength", "true")
+        self.engine.set_option("UCI_Elo", str(difficulty.elo))
+        self.engine_label.setText(f"Engine: {difficulty.elo} Elo")
+
     # ------------------------------------------------------------------
     # Engine lifecycle
     # ------------------------------------------------------------------
@@ -313,8 +341,7 @@ class MainWindow(QMainWindow):
             jar = find_engine_jar()
             self.engine = UciEngine(jar)
             self.engine.start()
-            self.engine.set_option("UCI_LimitStrength", "false")
-            self.engine_label.setText("Engine: ready")
+            self._apply_strength()
             self._new_game()
         except (FileNotFoundError, EngineError) as error:
             self.engine = None
@@ -361,7 +388,7 @@ class MainWindow(QMainWindow):
 
         self.model.set_fen(BoardModel.START_FEN)
         self.board.clear_hints()
-        self.board.set_last_move(move)
+        self.board.set_last_move(None)
         self.board.refresh()
         self._refresh_side_panel()
 
@@ -789,6 +816,12 @@ class MainWindow(QMainWindow):
                 self.theme_box.setCurrentIndex(index)
                 break
 
+        for index in range(self.strength_box.count()):
+            difficulty: Difficulty = self.strength_box.itemData(index)
+            if difficulty.elo == settings.engine_elo:
+                self.strength_box.setCurrentIndex(index)
+                break
+
         for index in range(self.theme_box.count()):
             if self.theme_box.itemData(index) == settings.theme:
                 self.theme_box.setCurrentIndex(index)
@@ -810,6 +843,11 @@ class MainWindow(QMainWindow):
                 engine_movetime_ms=movetime,
                 board_flipped=self.board.flipped,
                 theme=str(self.theme_box.currentData() or "classic"),
+                engine_elo=(
+                    self.strength_box.currentData().elo
+                    if self.strength_box.currentData() is not None
+                    else None
+                ),
             )
         )
 
